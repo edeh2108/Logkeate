@@ -1,5 +1,6 @@
 import os
 import re
+import time
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from urllib.parse import quote
@@ -26,6 +27,14 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(days=7),
     MAX_CONTENT_LENGTH=6 * 1024 * 1024,   # tope global (imagenes 2 MB, archivos 5 MB)
 )
+
+# Compresion de respuestas (si Flask-Compress no esta instalado, la app sigue funcionando)
+try:
+    from flask_compress import Compress
+    Compress(app)
+except ImportError:
+    pass
+
 crear_indices()
 
 
@@ -69,12 +78,28 @@ def msg_suspension(h):
             + " (hora de Lima) por acumular reportes.")
 
 
+# Cache corto del estado de suspension: evita una consulta a la BD en CADA peticion.
+# Con 1 worker (ver Procfile) la suspension se aplica al instante (se invalida en reportar()).
+_CACHE_USR = {}      # uid -> (momento, doc)
+TTL_USR = 30
+
+
+def usuario_sesion(uid):
+    t = time.monotonic()
+    c = _CACHE_USR.get(uid)
+    if c and t - c[0] < TTL_USR:
+        return c[1]
+    u = db.users.find_one({"_id": ObjectId(uid)}, {"suspendido_hasta": 1})
+    _CACHE_USR[uid] = (t, u)
+    return u
+
+
 def login_required(f):
     @wraps(f)
     def w(*a, **k):
         if "uid" not in session:
             raise ErrorApi("Debes iniciar sesion", 401)
-        u = db.users.find_one({"_id": ObjectId(session["uid"])}, {"suspendido_hasta": 1})
+        u = usuario_sesion(session["uid"])
         if not u:
             session.clear()
             raise ErrorApi("Debes iniciar sesion", 401)
@@ -435,10 +460,17 @@ def grafo_resumen():
         grado_maximo=max(grados.values(), default=0), mi_grado=mis_amigos,
         grado_impar=sum(1 for g in grados.values() if g % 2))
 # ---------- arboles ----------
+_ARBOL = {"t": 0.0, "v": None}
+
+
 @app.get("/api/unidades-publicas")
 def unidades_publicas():
-    """El formulario de registro necesita las escuelas antes de iniciar sesion."""
-    return jsonify(arboles.construir_arbol_unidades(list(db.academic_units.find())))
+    """El formulario de registro necesita las escuelas antes de iniciar sesion. El arbol casi nunca cambia: se cachea."""
+    if _ARBOL["v"] is None or time.monotonic() - _ARBOL["t"] > 3600:
+        _ARBOL.update(t=time.monotonic(), v=arboles.construir_arbol_unidades(list(db.academic_units.find())))
+    r = jsonify(_ARBOL["v"])
+    r.headers["Cache-Control"] = "public, max-age=3600"
+    return r
 
 
 # ---------- imagenes (se guardan en MongoDB: no dependen del disco del hosting) ----------
@@ -477,8 +509,9 @@ def ver_imagen(img_id):
     im = db.images.find_one({"_id": oid(img_id)})
     if not im:
         raise ErrorApi("Imagen no encontrada", 404)
+    # Una imagen nunca cambia de contenido para el mismo id: se puede cachear mucho tiempo
     return Response(bytes(im["data"]), mimetype=im["mime"],
-                    headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+                    headers={"Cache-Control": "private, max-age=604800, immutable", "X-Content-Type-Options": "nosniff"})
 
 
 # ---------- archivos adjuntos (posts, grupos y mensajes) ----------
@@ -581,28 +614,32 @@ def likes_de(tipo, ids):
 
 
 def serializar_posts(docs):
+    """Una sola consulta por tipo de dato (likes, fotos, comentarios) para TODAS las publicaciones."""
     me_id = yo()
-    cuenta, mios = likes_de("post", [p["_id"] for p in docs])
+    ids = [p["_id"] for p in docs]
+    cuenta, mios = likes_de("post", ids)
     fotos = fotos_de([p["autor"] for p in docs])
-    out = []
-    for p in docs:
-        out.append({"id": str(p["_id"]), "autor": p["autor_nombre"], "autor_id": str(p["autor"]),
-                    "autor_foto": fotos.get(p["autor"]),
-                    "texto": p.get("texto", ""),
-                    "imagen": str(p["imagen_id"]) if p.get("imagen_id") else None,
-                    "archivo": ({"id": str(p["archivo_id"]), "nombre": p.get("archivo_nombre", ""),
-                                 "tam": p.get("archivo_tam", 0)} if p.get("archivo_id") else None),
-                    "fecha": p["creado"].isoformat(), "likes": cuenta.get(p["_id"], 0),
-                    "yo_like": p["_id"] in mios,
-                    "mio": p["autor"] == me_id,
-                    "n_comentarios": db.comments.count_documents({"post_id": p["_id"]})})
-    return out
+    n_com = {d["_id"]: d["n"] for d in db.comments.aggregate([
+        {"$match": {"post_id": {"$in": ids}}}, {"$group": {"_id": "$post_id", "n": {"$sum": 1}}}])}
+    return [{"id": str(p["_id"]), "autor": p["autor_nombre"], "autor_id": str(p["autor"]),
+             "autor_foto": fotos.get(p["autor"]), "texto": p.get("texto", ""),
+             "imagen": str(p["imagen_id"]) if p.get("imagen_id") else None,
+             "archivo": ({"id": str(p["archivo_id"]), "nombre": p.get("archivo_nombre", ""),
+                          "tam": p.get("archivo_tam", 0)} if p.get("archivo_id") else None),
+             "fecha": p["creado"].isoformat(), "likes": cuenta.get(p["_id"], 0),
+             "yo_like": p["_id"] in mios, "mio": p["autor"] == me_id,
+             "n_comentarios": n_com.get(p["_id"], 0)} for p in docs]
 
 
 @app.get("/api/posts")
 @login_required
 def posts():
+    """Paginado por cursor: ?limite=10&antes=<id de la ultima publicacion vista>."""
     g, a = request.args.get("grupo"), request.args.get("autor")
+    try:
+        limite = min(max(int(request.args.get("limite", 10)), 1), 30)
+    except ValueError:
+        limite = 10
     if g:
         gid = oid(g)
         acceso_post({"grupo_id": gid})
@@ -617,8 +654,10 @@ def posts():
         # Muro general: solo mis publicaciones y las de mis amigos, sin las de grupos
         permitidos = servicios.vecinos(yo()) + [yo()]
         filtro = {"grupo_id": {"$exists": False}, "autor": {"$in": permitidos}}
-    docs = list(db.posts.find(filtro).sort("creado", -1).limit(30))
-    return jsonify(serializar_posts(docs))
+    if request.args.get("antes"):
+        filtro["_id"] = {"$lt": oid(request.args["antes"])}
+    docs = list(db.posts.find(filtro).sort("_id", -1).limit(limite + 1))
+    return jsonify(posts=serializar_posts(docs[:limite]), hay_mas=len(docs) > limite)
 
 
 @app.post("/api/posts")
@@ -643,8 +682,8 @@ def crear_post():
     if d.get("archivo_id"):                      # al final: solo se "fija" si todo lo demas es valido
         a = tomar_archivo(d["archivo_id"])
         doc.update(archivo_id=a["_id"], archivo_nombre=a["nombre"], archivo_tam=a["tam"])
-    db.posts.insert_one(doc)
-    return jsonify(ok=True), 201
+    db.posts.insert_one(doc)                     # insert_one agrega doc["_id"]
+    return jsonify(serializar_posts([doc])[0]), 201
 
 
 @app.delete("/api/posts/<post_id>")
@@ -733,10 +772,16 @@ def like(tipo, obj_id):
 # ---------- historias (duran 24 horas; las ven yo y mis amigos) ----------
 HORAS_HISTORIA = 24
 REACCIONES = ("\u2764\ufe0f", "\U0001F602", "\U0001F62E", "\U0001F622", "\U0001F44F", "\U0001F525")
+_ultima_limpieza = 0.0
 
 
 def limpiar_historias_vencidas():
-    """Respaldo del indice TTL: borra al instante lo vencido (historias, comentarios, reacciones e imagenes)."""
+    """Respaldo del indice TTL: borra al instante lo vencido (historias, comentarios, reacciones e imagenes).
+    Se ejecuta como maximo una vez por minuto (el indice TTL ya hace el trabajo principal)."""
+    global _ultima_limpieza
+    if time.monotonic() - _ultima_limpieza < 60:
+        return
+    _ultima_limpieza = time.monotonic()
     ahora = datetime.now(timezone.utc)
     vencidas = list(db.stories.find({"expira": {"$lte": ahora}}, {"imagen_id": 1}))
     if vencidas:
@@ -886,20 +931,28 @@ def es_admin_grupo(g, me_id):
     return db.group_members.find_one({"grupo_id": g["_id"], "user": me_id, "rol": "admin"}, {"_id": 1}) is not None
 
 
+def resumenes_grupos(gs, me_id):
+    """Resumen de VARIOS grupos con solo 2 consultas (antes eran 3 por cada grupo)."""
+    ids = [g["_id"] for g in gs]
+    cuenta = {d["_id"]: d["n"] for d in db.group_members.aggregate([
+        {"$match": {"grupo_id": {"$in": ids}}}, {"$group": {"_id": "$grupo_id", "n": {"$sum": 1}}}])}
+    mios = {m["grupo_id"]: m.get("rol") for m in db.group_members.find(
+        {"grupo_id": {"$in": ids}, "user": me_id}, {"grupo_id": 1, "rol": 1})}
+    return [{"id": str(g["_id"]), "nombre": g["nombre"], "descripcion": g.get("descripcion", ""),
+             "foto": str(g["foto_id"]) if g.get("foto_id") else None,
+             "puedo_editar": g["creador"] == me_id or mios.get(g["_id"]) == "admin",
+             "miembros": cuenta.get(g["_id"], 0), "soy_miembro": g["_id"] in mios,
+             "soy_creador": g["creador"] == me_id} for g in gs]
+
+
 def resumen_grupo(g, me_id):
-    return {"id": str(g["_id"]), "nombre": g["nombre"], "descripcion": g.get("descripcion", ""),
-            "foto": str(g["foto_id"]) if g.get("foto_id") else None,
-            "puedo_editar": es_admin_grupo(g, me_id),
-            "miembros": db.group_members.count_documents({"grupo_id": g["_id"]}),
-            "soy_miembro": db.group_members.find_one({"grupo_id": g["_id"], "user": me_id}, {"_id": 1}) is not None,
-            "soy_creador": g["creador"] == me_id}
+    return resumenes_grupos([g], me_id)[0]
 
 
 @app.get("/api/grupos")
 @login_required
 def grupos():
-    me_id = yo()
-    return jsonify([resumen_grupo(g, me_id) for g in db.groups.find().sort("creado", -1).limit(100)])
+    return jsonify(resumenes_grupos(list(db.groups.find().sort("creado", -1).limit(100)), yo()))
 
 
 @app.post("/api/grupos")
@@ -1071,7 +1124,7 @@ def conversaciones():
         {"$match": {"par": {"$in": list(pares)}, "borrado_para": {"$ne": me_id}}}, {"$sort": {"_id": -1}},
         {"$group": {"_id": "$par", "m": {"$first": "$$ROOT"}}}])}
     sin_leer = {d["_id"]: d["n"] for d in db.messages.aggregate([
-        {"$match": {"receptor": me_id, "leido": False, "emisor": {"$in": amigos_ids},
+        {"$match": {"receptor": me_id, "leido": False,
                     "eliminado": {"$ne": True}, "borrado_para": {"$ne": me_id}}},
         {"$group": {"_id": "$emisor", "n": {"$sum": 1}}}])}
     users = {u["_id"]: u for u in db.users.find({"_id": {"$in": amigos_ids}}, {"nombres": 1, "foto_id": 1})}
@@ -1099,9 +1152,9 @@ def mensajes_no_leidos():
 
 
 def contar_no_leidos():
+    """1 sola consulta (contactos_chat ya incluye a todo el que tiene mensajes visibles para mi)."""
     return db.messages.count_documents(
-        {"receptor": yo(), "leido": False, "emisor": {"$in": contactos_chat(yo())},
-         "eliminado": {"$ne": True}, "borrado_para": {"$ne": yo()}})
+        {"receptor": yo(), "leido": False, "eliminado": {"$ne": True}, "borrado_para": {"$ne": yo()}})
 
 
 @app.get("/api/mensajes/<otro>")
@@ -1117,7 +1170,8 @@ def historial(otro):
         docs = list(db.messages.find({**visibles, "_id": {"$gt": oid(despues)}}).sort("_id", 1).limit(100))
     else:
         docs = list(db.messages.find(visibles).sort("_id", -1).limit(50))[::-1]
-    db.messages.update_many({"par": par, "receptor": yo(), "leido": False}, {"$set": {"leido": True}})
+    if any(m["receptor"] == yo() and not m["leido"] for m in docs):
+        db.messages.update_many({"par": par, "receptor": yo(), "leido": False}, {"$set": {"leido": True}})
     return jsonify([json_mensaje(m) for m in docs])
 
 
@@ -1265,6 +1319,7 @@ def reportar(otro):
         db.users.update_one({"_id": otro_id},
                             {"$set": {"suspendido_hasta": ahora + timedelta(days=DIAS_SUSPENSION)}})
         db.reports.update_many({"reportado": otro_id, "activo": True}, {"$set": {"activo": False}})
+        _CACHE_USR.pop(str(otro_id), None)       # la suspension se aplica al instante
     return jsonify(ok=True), 201
 
 
@@ -1312,7 +1367,8 @@ def buscar_rapido():
     reps = reportes_mios()
     personas = [publico(u, resumen_relacion(yo_id, rels.get(str(u["_id"])), u["_id"], reps))
                 for u in db.users.find(filtro, PROY).limit(20)]
-    return jsonify(personas=personas, grupos=[resumen_grupo(g, yo_id) for g in db.groups.find({"nombre": rx}).limit(10)])
+    return jsonify(personas=personas,
+                   grupos=resumenes_grupos(list(db.groups.find({"nombre": rx}).limit(10)), yo_id))
 
 
 if __name__ == "__main__":

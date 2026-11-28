@@ -42,11 +42,37 @@ const fecha = (s) => new Date(/[zZ]|[+-]\d\d:\d\d$/.test(s) ? s : s + "Z").toLoc
 // Avatar con iniciales y color estable segun el nombre
 function avatar(nombre, peq = false, foto = null, grande = false) {
   const tam = (peq ? " peq" : "") + (grande ? " grande" : "");
-  if (foto) return el("img", { class: "avatar" + tam, src: `/api/imagenes/${foto}`, alt: nombre });
+  if (foto) return el("img", { class: "avatar" + tam, src: `/api/imagenes/${foto}`, alt: nombre, loading: "lazy", decoding: "async" });
   const ini = (nombre || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
   let h = 0;
   for (const c of nombre || "") h = (h * 31 + c.charCodeAt(0)) % 360;
   return el("span", { class: "avatar" + tam, style: `background:hsl(${h} 45% 38%)` }, ini);
+}
+
+// Reduce las fotos ANTES de subirlas (una foto de celular de 3 MB queda en ~200 KB)
+async function reducirImagen(f, maxLado = 1280, calidad = 0.85) {
+  if (!/^image\/(jpeg|png|webp)$/.test(f.type)) return f;     // los GIF se dejan (pueden ser animados)
+  try {
+    const bmp = await createImageBitmap(f);
+    const k = Math.min(1, maxLado / Math.max(bmp.width, bmp.height));
+    if (k === 1 && f.size < 300 * 1024) { bmp.close?.(); return f; }
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * k);
+    c.height = Math.round(bmp.height * k);
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);   // PNG transparente -> fondo blanco
+    ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close?.();
+    const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", calidad));
+    return blob && blob.size < f.size ? new File([blob], "foto.jpg", { type: "image/jpeg" }) : f;
+  } catch { return f; }
+}
+
+// Reduce y sube una imagen; devuelve su id
+async function subirImagen(f, maxLado = 1280) {
+  const fd = new FormData();
+  fd.append("imagen", await reducirImagen(f, maxLado));
+  return (await api("/api/imagenes", { method: "POST", form: fd })).id;
 }
 
 // Ventana flotante generica (nueva historia, visor de historias, reportes). Devuelve la funcion para cerrarla.
@@ -135,6 +161,7 @@ function entrarApp(u) {
   $("vista-auth").hidden = true;
   $("vista-app").hidden = false;
   pintarChip(u);
+  miId = u.id;
   // Entrada base del historial: "atras" desde aqui sale de la app. Si recargas en #perfil, vuelves a #perfil.
   const inicial = location.hash.slice(1);
   const tab = CARGADORES[inicial] && inicial !== "buscar" ? inicial : "muro";
@@ -170,7 +197,13 @@ $("btn-logout").addEventListener("click", async () => {
 
 /* ===================== Navegacion (menu izquierdo + historial del navegador) ===================== */
 let tabActual = "muro";
+let miId = null;   // id de mi cuenta (se llena al entrar)
 const CARGADORES = { muro: cargarPosts, buscar: async () => {}, amigos: cargarAmigos, mensajes: cargarMensajes, grupos: listarGrupos, perfil: cargarPerfil, config: cargarConfig };
+
+// Marca una opcion del menu. tab = null => ninguna queda marcada (ej. al ver el muro de otra persona)
+function marcarMenu(tab) {
+  document.querySelectorAll(".menu button").forEach((x) => x.classList.toggle("activo", x.dataset.tab === tab));
+}
 
 // empujar = true: guarda la seccion en el historial (para que "atras" vuelva a la anterior de la app)
 async function irA(tab, cargar = true, empujar = true) {
@@ -178,7 +211,7 @@ async function irA(tab, cargar = true, empujar = true) {
   tabActual = tab;
   const est = history.state || {};
   if (empujar && !(est.tab === tab && !est.id)) history.pushState({ tab }, "", "#" + tab);
-  document.querySelectorAll(".menu button").forEach((x) => x.classList.toggle("activo", x.dataset.tab === tab));
+  marcarMenu(tab);
   document.querySelectorAll(".contenido > section").forEach((s) => (s.hidden = s.id !== `tab-${tab}`));
   mostrarError("msg-app", null);
   $("panel-resultado").hidden = true;
@@ -256,7 +289,8 @@ async function subirArchivo(f) {
   return api("/api/archivos", { method: "POST", form: fd });      // { id, nombre, tam }
 }
 
-// Caja para publicar (muro, muro personal o grupo): texto + emojis + foto y/o archivo opcionales
+// Caja para publicar (muro, muro personal o grupo): texto + emojis + foto y/o archivo opcionales.
+// alPublicar(nuevaPublicacion) recibe la publicacion ya creada (no hace falta recargar todo el muro).
 function composer(grupoId, alPublicar) {
   const area = el("textarea", { maxlength: "1000",
     placeholder: grupoId ? "Comparte algo con el grupo…" : "¿Qué quieres compartir con San Marcos?" });
@@ -279,8 +313,7 @@ function composer(grupoId, alPublicar) {
   fotoIn.addEventListener("change", () => {
     const f = fotoIn.files[0]; fotoIn.value = "";
     if (!f) return;
-    if (f.size > MAX_IMAGEN) return mostrarError("msg-app", new Error("La imagen no puede pasar de 2 MB"));
-    mostrarError("msg-app", null); img = f; pintarVista();
+    mostrarError("msg-app", null); img = f; pintarVista();       // se reduce al subirla, no hace falta limitar aqui
   });
   docIn.addEventListener("change", () => {
     const f = docIn.files[0]; docIn.value = "";
@@ -294,17 +327,13 @@ function composer(grupoId, alPublicar) {
     pub.disabled = true;
     try {
       let imagen_id = null, archivo_id = null;
-      if (img) {
-        const fd = new FormData();
-        fd.append("imagen", img);
-        imagen_id = (await api("/api/imagenes", { method: "POST", form: fd })).id;
-      }
+      if (img) imagen_id = await subirImagen(img);
       if (doc) archivo_id = (await subirArchivo(doc)).id;
-      await api("/api/posts", { method: "POST", body: { texto: area.value, imagen_id, archivo_id, grupo_id: grupoId } });
+      const nuevo = await api("/api/posts", { method: "POST", body: { texto: area.value, imagen_id, archivo_id, grupo_id: grupoId } });
       area.value = "";
       limpiar();
       mostrarError("msg-app", null);
-      await alPublicar();
+      await alPublicar(nuevo);
     } catch (e) { mostrarError("msg-app", e); }
     pub.disabled = false;
   });
@@ -317,7 +346,6 @@ function composer(grupoId, alPublicar) {
 
 /* ===================== Historias (duran 24 h) ===================== */
 function nuevaHistoria(f) {
-  if (f.size > 2 * 1024 * 1024) return mostrarError("msg-app", new Error("La imagen no puede pasar de 2 MB"));
   mostrarError("msg-app", null);
   const texto = el("input", { placeholder: "Añade un texto (opcional)", maxlength: "150" });
   const msg = el("p", { class: "error", role: "alert" });
@@ -328,9 +356,7 @@ function nuevaHistoria(f) {
   ok.addEventListener("click", async () => {
     ok.disabled = true;
     try {
-      const fd = new FormData();
-      fd.append("imagen", f);
-      const { id } = await api("/api/imagenes", { method: "POST", form: fd });
+      const id = await subirImagen(f, 1080);
       await api("/api/historias", { method: "POST", body: { imagen_id: id, texto: texto.value } });
       cerrar();
       await pintarHistorias();
@@ -443,22 +469,41 @@ async function pintarHistorias() {
 }
 
 /* ===================== Muro + comentarios (ARBOL) ===================== */
-// Muro general (yo y mis amigos), publicaciones de un grupo (grupoId) o muro personal de alguien (autorId)
-async function pintarPosts(cont, grupoId, autorId = null, vacioAutor = null) {
-  const q = grupoId ? `?grupo=${grupoId}` : autorId ? `?autor=${autorId}` : "";
-  const posts = await api("/api/posts" + q);
-  const vacio = vacioAutor || (grupoId ? "Aún no hay publicaciones en este grupo. ¡Escribe la primera!"
-    : "Tu muro está vacío. Publica algo o agrega amigos para ver lo que comparten.");
-  const recargar = () => pintarPosts(cont, grupoId, autorId, vacioAutor);
-  cont.replaceChildren(...(posts.length ? posts.map((p) => tarjetaPost(p, recargar)) : [el("p", { class: "muted vacio" }, vacio)]));
+const POR_PAGINA = 10;
+
+// Lista de publicaciones con "Ver más" (paginacion por cursor).
+// Devuelve cargar() (siguiente pagina) y nuevo(p) (agrega una publicacion arriba sin recargar).
+function feed(cont, { grupoId = null, autorId = null, vacio = "" } = {}) {
+  const lista = el("div");
+  const aviso = el("p", { class: "muted vacio", hidden: "" }, vacio);
+  const mas = el("button", { type: "button", class: "sec separa", hidden: "" }, "Ver más publicaciones");
+  cont.replaceChildren(lista, aviso, mas);
+  let ultimo = null;
+
+  const agregar = (p, arriba = false) => {
+    const card = tarjetaPost(p, () => { card.remove(); aviso.hidden = lista.children.length > 0; });
+    arriba ? lista.prepend(card) : lista.append(card);
+  };
+  const cargar = async () => {
+    mas.disabled = true;
+    const q = new URLSearchParams({ limite: POR_PAGINA });
+    if (grupoId) q.set("grupo", grupoId); else if (autorId) q.set("autor", autorId);
+    if (ultimo) q.set("antes", ultimo);
+    const r = await api("/api/posts?" + q);
+    r.posts.forEach((p) => agregar(p));
+    if (r.posts.length) ultimo = r.posts[r.posts.length - 1].id;
+    mas.hidden = !r.hay_mas;
+    mas.disabled = false;
+    aviso.hidden = lista.children.length > 0;
+  };
+  mas.addEventListener("click", () => cargar().catch((e) => { mas.disabled = false; mostrarError("msg-app", e); }));
+  return { cargar, nuevo: (p) => { agregar(p, true); aviso.hidden = true; } };
 }
 
 async function cargarPosts() {
-  $("composer-muro").replaceChildren(composer(null, cargarPosts));
-  await Promise.all([
-    pintarHistorias().catch((e) => mostrarError("msg-app", e)),
-    pintarPosts($("posts")),
-  ]);
+  const f = feed($("posts"), { vacio: "Tu muro está vacío. Publica algo o agrega amigos para ver lo que comparten." });
+  $("composer-muro").replaceChildren(composer(null, f.nuevo));
+  await Promise.all([pintarHistorias().catch((e) => mostrarError("msg-app", e)), f.cargar()]);
 }
 
 function tarjetaPost(p, alBorrar) {
@@ -490,7 +535,7 @@ function tarjetaPost(p, alBorrar) {
       el("div", {}, el("button", { type: "button", class: "nombre-link", title: "Ver muro",
         onclick: () => abrirMuro(p.autor_id) }, p.autor), el("span", { class: "muted" }, fecha(p.fecha)))),
     ...(p.texto ? [el("p", { class: "texto" }, p.texto)] : []),
-    ...(p.imagen ? [el("img", { class: "foto", src: `/api/imagenes/${p.imagen}`, alt: "Imagen publicada", loading: "lazy" })] : []),
+    ...(p.imagen ? [el("img", { class: "foto", src: `/api/imagenes/${p.imagen}`, alt: "Imagen publicada", loading: "lazy", decoding: "async" })] : []),
     ...(p.archivo ? [chipArchivo(p.archivo)] : []),
     el("div", { class: "acciones" }, botonLike("post", p.id, p.likes, p.yo_like), btn, ...extra), zona);
 }
@@ -613,8 +658,11 @@ $("btn-buscar").addEventListener("click", async () => {
 });
 
 /* ===================== Reportes (aviso para la cuenta reportada + ventana de reporte) ===================== */
-// Solo la cuenta reportada ve este aviso; nunca se revela quien la reporto
+// Solo la cuenta reportada ve este aviso; nunca se revela quien la reporto. Maximo 1 consulta cada 30 s.
+let ultimoAviso = 0;
 async function avisoReportes() {
+  if (Date.now() - ultimoAviso < 30000) return;
+  ultimoAviso = Date.now();
   try {
     const r = await api("/api/mis-reportes");
     const c = $("aviso-reportes");
@@ -735,7 +783,7 @@ async function cargarAmigos() {
 /* ===================== Grupos (conjunto de miembros) ===================== */
 function avatarGrupo(g, peq = false, grande = false) {
   const tam = (peq ? " peq" : "") + (grande ? " grande" : "");
-  if (g.foto) return el("img", { class: "avatar" + tam, src: `/api/imagenes/${g.foto}`, alt: g.nombre });
+  if (g.foto) return el("img", { class: "avatar" + tam, src: `/api/imagenes/${g.foto}`, alt: g.nombre, loading: "lazy", decoding: "async" });
   return el("span", { class: "avatar grupo" + tam }, "👥");
 }
 
@@ -786,12 +834,10 @@ async function mostrarGrupo(id) {
   const archivo = el("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", hidden: "" });
   archivo.addEventListener("change", async () => {
     const f = archivo.files[0];
+    archivo.value = "";
     if (!f) return;
-    if (f.size > 2 * 1024 * 1024) return mostrarError("msg-app", new Error("La foto no puede pasar de 2 MB"));
     try {
-      const fd = new FormData();
-      fd.append("imagen", f);
-      const { id: fotoId } = await api("/api/imagenes", { method: "POST", form: fd });
+      const fotoId = await subirImagen(f, 400);
       await api(`/api/grupos/${id}/foto`, { method: "PUT", body: { foto_id: fotoId } });
       mostrarError("msg-app", null);
       await mostrarGrupo(id);
@@ -819,11 +865,14 @@ async function mostrarGrupo(id) {
   );
   const cont = el("div");
   const partes = [cab];
+  let f = null;
   // El cuadro de publicar del grupo ya permite adjuntar fotos y archivos
-  if (g.soy_miembro) partes.push(composer(id, () => pintarPosts(cont, id)), cont);
-  else partes.push(el("div", { class: "card" }, el("p", { class: "muted" }, "Únete al grupo para ver y compartir publicaciones.")));
+  if (g.soy_miembro) {
+    f = feed(cont, { grupoId: id, vacio: "Aún no hay publicaciones en este grupo. ¡Escribe la primera!" });
+    partes.push(composer(id, f.nuevo), cont);
+  } else partes.push(el("div", { class: "card" }, el("p", { class: "muted" }, "Únete al grupo para ver y compartir publicaciones.")));
   $("vista-grupos").replaceChildren(...partes);
-  if (g.soy_miembro) await pintarPosts(cont, id);
+  if (f) await f.cargar();
 }
 
 // Abre un grupo y lo registra en el historial (atras vuelve a donde estabas)
@@ -847,6 +896,7 @@ function pintarBadge(id, total) {
 
 // Globos del menu: mensajes sin leer y solicitudes de amistad recibidas
 async function actualizarBadge() {
+  if (document.hidden) return;
   try {
     const n = await api("/api/notificaciones");
     pintarBadge("badge-msg", n.mensajes);
@@ -901,8 +951,8 @@ async function cargarMensajes(abrirId = null) {
     };
     const elegir = (f, tipo) => {
       if (!f) return;
-      if (f.size > (tipo === "img" ? MAX_IMAGEN : MAX_ARCHIVO))
-        return mostrarError("msg-app", new Error(tipo === "img" ? "La imagen no puede pasar de 2 MB" : "El archivo no puede pasar de 5 MB"));
+      if (tipo === "doc" && f.size > MAX_ARCHIVO)
+        return mostrarError("msg-app", new Error("El archivo no puede pasar de 5 MB"));
       mostrarError("msg-app", null);
       adj = { tipo, f };
       pintarAdj();
@@ -1005,13 +1055,8 @@ async function cargarMensajes(abrirId = null) {
       enviar.disabled = true;
       try {
         const body = { texto };
-        if (adj && adj.tipo === "img") {
-          const fd = new FormData();
-          fd.append("imagen", adj.f);
-          body.imagen_id = (await api("/api/imagenes", { method: "POST", form: fd })).id;
-        } else if (adj) {
-          body.archivo_id = (await subirArchivo(adj.f)).id;
-        }
+        if (adj && adj.tipo === "img") body.imagen_id = await subirImagen(adj.f);
+        else if (adj) body.archivo_id = (await subirArchivo(adj.f)).id;
         await api(`/api/mensajes/${c.id}`, { method: "POST", body });
         inp.value = "";
         adj = null;
@@ -1043,17 +1088,20 @@ async function cargarMensajes(abrirId = null) {
     await sincronizar();          // punto de partida de los cambios en vivo
     await traer(true);
     if (!ultimoId) caja.append(el("p", { class: "muted vacio" }, "Aún no hay mensajes. ¡Saluda!"));
-    traerActivo = async () => { await traer(); await sincronizar(); };
+    // mensajes nuevos cada 4 s; cambios (editados/eliminados) solo en los ciclos "lentos"
+    traerActivo = async (conCambios) => { await traer(); if (conCambios) await sincronizar(); };
     inp.focus();
     actualizarBadge();
   };
 
-  // Cada 4 s: trae mensajes nuevos del chat abierto y refresca la lista (no leidos, ultimo mensaje)
+  // Cada 4 s: mensajes nuevos del chat abierto. Cada 12 s: cambios en mensajes y lista de conversaciones.
+  let ciclo = 0;
   const tick = async () => {
     if (document.hidden) return;
-    try { if (traerActivo) await traerActivo(); }
+    const lento = ++ciclo % 3 === 0;
+    try { if (traerActivo) await traerActivo(lento); }
     catch (e) { traerActivo = null; mostrarError("msg-app", e); }
-    try { convs = await api("/api/mensajes"); pintarLista(); } catch { /* se reintenta */ }
+    if (lento) { try { convs = await api("/api/mensajes"); pintarLista(); } catch { /* se reintenta */ } }
   };
 
   convs = await api("/api/mensajes");
@@ -1070,9 +1118,11 @@ async function cargarMensajes(abrirId = null) {
 /* ===================== Muro personal (mi perfil y el de los demás) ===================== */
 let muroId = null;      // perfil que se está viendo en la pestaña "perfil"
 
-// Abre el muro de alguien y lo registra en el historial (atras vuelve a donde estabas)
+// Abre el muro de alguien y lo registra en el historial (atras vuelve a donde estabas).
+// El menu solo marca "Mi perfil" cuando el muro es el mio.
 function abrirMuro(id, empujar = true) {
   return irA("perfil", false, false).then(() => {
+    marcarMenu(id === miId ? "perfil" : null);
     if (empujar) history.pushState({ tab: "perfil", id }, "", "#perfil");
     return mostrarMuro(id);
   }).catch((e) => mostrarError("msg-app", e));
@@ -1084,10 +1134,13 @@ async function cargarPerfil() {
 }
 
 async function mostrarMuro(id = null) {
-  const mio = await api("/api/me");
-  const uid = id || mio.id;
+  const uid = id || miId;
   muroId = uid;
-  const u = await api(`/api/perfiles/${uid}`);
+  const [u, mio] = await Promise.all([
+    api(`/api/perfiles/${uid}`),
+    uid === miId ? api("/api/me") : null,      // solo lo necesito para editar mi propio perfil
+  ]);
+  marcarMenu(uid === miId ? "perfil" : null);
   const rel = u.relacion || { estado: "INEXISTENTE" };
   const textoEstado = u.soy_yo ? null : {
     ACEPTADA: "Son amigos",
@@ -1105,12 +1158,10 @@ async function mostrarMuro(id = null) {
     const archivo = el("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", hidden: "" });
     archivo.addEventListener("change", async () => {
       const f = archivo.files[0];
+      archivo.value = "";
       if (!f) return;
-      if (f.size > MAX_IMAGEN) return mostrarError("msg-app", new Error("La foto no puede pasar de 2 MB"));
       try {
-        const fd = new FormData();
-        fd.append("imagen", f);
-        const { id: fotoId } = await api("/api/imagenes", { method: "POST", form: fd });
+        const fotoId = await subirImagen(f, 400);
         pintarChip(await api("/api/perfil", { method: "PUT", body: { foto_id: fotoId } }));
         mostrarError("msg-app", null);
         await mostrarMuro(uid);
@@ -1145,11 +1196,11 @@ async function mostrarMuro(id = null) {
   if (u.puede_ver_muro) {
     const cont = el("div");
     const vacio = u.soy_yo ? "Aún no has publicado nada. ¡Comparte algo!" : `${u.nombres.split(" ")[0]} aún no ha publicado nada.`;
-    const recargar = () => pintarPosts(cont, null, uid, vacio);
-    if (u.soy_yo) partes.push(composer(null, recargar));
+    const f = feed(cont, { autorId: uid, vacio });
+    if (u.soy_yo) partes.push(composer(null, f.nuevo));
     partes.push(cont);
     $("vista-perfil").replaceChildren(...partes);
-    await recargar();
+    await f.cargar();
   } else {
     partes.push(el("div", { class: "card" }, el("p", { class: "muted vacio" },
       `Solo los amigos de ${u.nombres.split(" ")[0]} pueden ver sus publicaciones.`)));
