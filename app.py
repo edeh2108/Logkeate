@@ -1250,13 +1250,17 @@ def exigir_amistad(otro_id):
 
 
 def contactos_chat(me_id):
-    """Personas con las que tengo mensajes VISIBLES. Una conversacion eliminada desaparece de la lista
-    (la amistad no cambia: para volver a escribir se usa "Nuevo mensaje"). Si la otra persona escribe
-    de nuevo, la conversacion reaparece, pero solo con los mensajes nuevos. Un bloqueo o eliminar la
-    amistad NO borra el historial."""
+    """Personas que aparecen en mi lista de chats: las que tienen mensajes VISIBLES para mi, mas las
+    que archive o vacie (esas conservan su conversacion aunque no tenga mensajes). Eliminar una conversacion
+    la quita de la lista (la amistad no cambia: para volver a escribir se usa "Nuevo mensaje"). Si la otra
+    persona escribe de nuevo, la conversacion reaparece, pero solo con los mensajes nuevos. Un bloqueo o
+    eliminar la amistad NO borra el historial."""
     vis = {"borrado_para": {"$ne": me_id}}
-    return list(set(db.messages.distinct("emisor", {"receptor": me_id, **vis})) |
-                set(db.messages.distinct("receptor", {"emisor": me_id, **vis})))
+    ids = set(db.messages.distinct("emisor", {"receptor": me_id, **vis})) | \
+        set(db.messages.distinct("receptor", {"emisor": me_id, **vis}))
+    ids |= {p["otro"] for p in db.chat_prefs.find(
+        {"user": me_id, "$or": [{"archivado": True}, {"vaciado": True}]}, {"otro": 1})}
+    return list(ids)
 
 
 def estado_chat(me_id, doc):
@@ -1274,12 +1278,16 @@ def estado_chat(me_id, doc):
 
 
 def exigir_conversacion(otro_id):
-    """Para LEER el chat: amigos, o personas con historial visible en comun (aunque haya bloqueo)."""
+    """Para LEER el chat: amigos, o personas con historial visible (o chat archivado/vaciado) en comun,
+    aunque haya bloqueo."""
     if otro_id == yo():
         raise ErrorApi("No puedes escribirte a ti mismo")
     par = servicios.clave_par(yo(), otro_id)
     doc = db.friend_requests.find_one({"par": par}, {"estado": 1})
     if doc and doc["estado"] == "ACEPTADA":
+        return
+    if db.chat_prefs.find_one({"user": yo(), "otro": otro_id,
+                               "$or": [{"archivado": True}, {"vaciado": True}]}, {"_id": 1}):
         return
     if not db.messages.find_one({"par": par, "borrado_para": {"$ne": yo()}}, {"_id": 1}):
         raise ErrorApi("Solo puedes chatear con tus amigos", 403)
@@ -1324,10 +1332,12 @@ def purgar_mensajes(par, a, b):
 @app.get("/api/mensajes")
 @login_required
 def conversaciones():
-    """Una conversacion por persona con mensajes visibles, con el ultimo mensaje y los no leidos."""
+    """Una conversacion por persona con mensajes visibles (o archivada/vaciada), con el ultimo mensaje,
+    los no leidos y si esta archivada."""
     me_id = yo()
-    amigos_ids = contactos_chat(me_id)          # solo quienes tienen mensajes visibles para mi
+    amigos_ids = contactos_chat(me_id)          # quienes tienen mensajes visibles para mi (o chat archivado/vaciado)
     rels = servicios.relaciones_con(me_id)
+    prefs = {p["otro"]: p for p in db.chat_prefs.find({"user": me_id})}
     pares = {servicios.clave_par(me_id, a): a for a in amigos_ids}
     ultimos = {d["_id"]: d["m"] for d in db.messages.aggregate([
         {"$match": {"par": {"$in": list(pares)}, "borrado_para": {"$ne": me_id}}}, {"$sort": {"_id": -1}},
@@ -1348,6 +1358,7 @@ def conversaciones():
                     "ultimo": (("Tú: " if m["emisor"] == me_id else "") + vista_previa(m))[:60] if m else "",
                     "fecha": m["creado"].isoformat() if m else None,
                     "no_leidos": sin_leer.get(a, 0),
+                    "archivado": bool(prefs.get(a, {}).get("archivado")),
                     **estado_chat(me_id, rels.get(str(a)))})
     out.sort(key=lambda c: c["nombres"].lower())
     out.sort(key=lambda c: c["fecha"] or "", reverse=True)       # recientes primero
@@ -1413,6 +1424,10 @@ def enviar_mensaje(otro):
         a = tomar_archivo(d["archivo_id"])
         doc.update(archivo_id=a["_id"], archivo_nombre=a["nombre"], archivo_tam=a["tam"])
     db.messages.insert_one(doc)
+    # Un mensaje nuevo saca el chat del archivo (para quien lo habia archivado, sea quien escribe o quien recibe)
+    db.chat_prefs.update_many(
+        {"archivado": True, "$or": [{"user": otro_id, "otro": yo()}, {"user": yo(), "otro": otro_id}]},
+        {"$set": {"archivado": False}})
     return jsonify(ok=True), 201
 
 
@@ -1490,14 +1505,54 @@ def borrar_mensaje(otro, mid):
 @app.delete("/api/mensajes/<otro>")
 @login_required
 def borrar_conversacion(otro):
-    """Elimina la CONVERSACION solo para mi: desaparece de mi lista. La otra persona conserva sus mensajes;
-    si ambos la eliminan, se purga de verdad. Sigo pudiendo escribirle desde "Nuevo mensaje" si somos amigos."""
+    """ELIMINAR CHAT (solo para mi): desaparece de mi lista y se borran mis mensajes. La otra persona conserva
+    los suyos; si ambos los eliminan, se purgan de verdad. Sigo pudiendo escribirle desde "Nuevo mensaje"
+    si somos amigos."""
     otro_id = oid(otro)
     if otro_id == yo():
         raise ErrorApi("No puedes escribirte a ti mismo")
     par = servicios.clave_par(yo(), otro_id)
     db.messages.update_many({"par": par}, {"$addToSet": {"borrado_para": yo()}})
     purgar_mensajes(par, yo(), otro_id)
+    db.chat_prefs.delete_one({"user": yo(), "otro": otro_id})     # ya no queda archivado ni "vaciado"
+    return jsonify(ok=True)
+
+
+def _otro_chat(otro):
+    otro_id = oid(otro)
+    if otro_id == yo():
+        raise ErrorApi("No puedes escribirte a ti mismo")
+    if not db.users.find_one({"_id": otro_id}, {"_id": 1}):
+        raise ErrorApi("Usuario no encontrado", 404)
+    return otro_id
+
+
+@app.post("/api/chats/<otro>/archivar")
+@login_required
+def archivar_chat(otro):
+    """ARCHIVAR CHAT (solo para mi): {"archivado": true|false}. El chat sale de la lista principal y se ve en
+    "Archivados". Si llega un mensaje nuevo, vuelve solo a la lista principal."""
+    otro_id = _otro_chat(otro)
+    valor = datos().get("archivado", True) is True
+    clave = {"user": yo(), "otro": otro_id}
+    if valor:
+        db.chat_prefs.update_one(clave, {"$set": {"archivado": True}}, upsert=True)
+    else:
+        db.chat_prefs.update_one(clave, {"$set": {"archivado": False}})
+        db.chat_prefs.delete_one({**clave, "vaciado": {"$ne": True}})   # sin nada que recordar: se borra el registro
+    return jsonify(archivado=valor)
+
+
+@app.post("/api/chats/<otro>/vaciar")
+@login_required
+def vaciar_chat(otro):
+    """VACIAR CHAT (solo para mi): borra todos mis mensajes pero la conversacion se queda en mi lista.
+    La otra persona conserva los suyos; si ambos los ocultan, se purgan de verdad."""
+    otro_id = _otro_chat(otro)
+    par = servicios.clave_par(yo(), otro_id)
+    db.messages.update_many({"par": par}, {"$addToSet": {"borrado_para": yo()}})
+    purgar_mensajes(par, yo(), otro_id)
+    db.chat_prefs.update_one({"user": yo(), "otro": otro_id}, {"$set": {"vaciado": True}}, upsert=True)
     return jsonify(ok=True)
 
 

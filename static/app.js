@@ -39,14 +39,15 @@ function mostrarError(id, e) { $(id).textContent = e ? e.message : ""; }
 // Las fechas del servidor vienen en UTC sin "Z": se agrega para mostrarlas en hora local
 const fecha = (s) => new Date(/[zZ]|[+-]\d\d:\d\d$/.test(s) ? s : s + "Z").toLocaleString();
 
-// Avatar con iniciales y color estable segun el nombre
+// Avatar con iniciales y color estable segun el nombre.
+// translate="no": evita que el traductor del navegador cambie las iniciales (p. ej. "DC" -> "corriente continua").
 function avatar(nombre, peq = false, foto = null, grande = false) {
   const tam = (peq ? " peq" : "") + (grande ? " grande" : "");
   if (foto) return el("img", { class: "avatar" + tam, src: `/api/imagenes/${foto}`, alt: nombre, loading: "lazy", decoding: "async" });
   const ini = (nombre || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
   let h = 0;
   for (const c of nombre || "") h = (h * 31 + c.charCodeAt(0)) % 360;
-  return el("span", { class: "avatar" + tam, style: `background:hsl(${h} 45% 38%)` }, ini);
+  return el("span", { class: "avatar notranslate" + tam, translate: "no", style: `background:hsl(${h} 45% 38%)` }, ini);
 }
 
 // Reduce las fotos ANTES de subirlas (una foto de celular de 3 MB queda en ~200 KB)
@@ -89,6 +90,30 @@ function abrirModal(contenido, alCerrar) {
   fondo.append(contenido);
   document.body.append(fondo);
   return cerrar;
+}
+
+/* ===================== Menu flotante de opciones (lista de chats y cabecera del chat) ===================== */
+// Se dibuja en <body> con position:fixed para que ningun contenedor con scroll lo recorte.
+function cerrarMenusChat() { document.querySelectorAll(".chat-menu").forEach((m) => m.remove()); }
+window.addEventListener("scroll", cerrarMenusChat, { passive: true });
+window.addEventListener("resize", cerrarMenusChat);
+
+// opciones: [[texto, funcion, clase opcional], ...]
+function menuFlotante(boton, opciones) {
+  const previo = document.querySelector(".chat-menu");
+  cerrarMenusChat();
+  if (previo && previo._boton === boton) return;            // segundo clic en el mismo boton: solo cierra
+  const menu = el("div", { class: "chat-menu", role: "menu" },
+    ...opciones.map(([txt, fn, clase]) => el("button", { type: "button", role: "menuitem", class: clase || "",
+      onclick: () => { cerrarMenusChat(); fn(); } }, txt)));
+  menu._boton = boton;
+  document.body.append(menu);
+  const r = boton.getBoundingClientRect();
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  const izq = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
+  const arriba = r.bottom + 4 + h > window.innerHeight ? Math.max(8, r.top - h - 4) : r.bottom + 4;
+  menu.style.left = izq + "px";
+  menu.style.top = arriba + "px";
 }
 
 /* ===================== Tamaño de letra (Configuracion) ===================== */
@@ -208,6 +233,7 @@ function marcarMenu(tab) {
 // empujar = true: guarda la seccion en el historial (para que "atras" vuelva a la anterior de la app)
 async function irA(tab, cargar = true, empujar = true) {
   detenerSondeo();
+  cerrarMenusChat();
   tabActual = tab;
   const est = history.state || {};
   if (empujar && !(est.tab === tab && !est.id)) history.pushState({ tab }, "", "#" + tab);
@@ -255,6 +281,7 @@ function botonEmoji(campo) {
 document.addEventListener("click", (ev) => {
   if (!ev.target.closest(".emoji-wrap")) document.querySelectorAll(".emoji-pop").forEach((p) => (p.hidden = true));
   if (!ev.target.closest(".msg-wrap")) document.querySelectorAll(".msg-menu").forEach((p) => (p.hidden = true));
+  if (!ev.target.closest(".chat-menu, .chat-opc")) cerrarMenusChat();
   if (!ev.target.closest(".buscador")) $("sugerencias").hidden = true;
 });
 
@@ -1199,25 +1226,78 @@ function abrirMensajes(id, empujar = true) {
 
 async function cargarMensajes(abrirId = null) {
   let convs = [], activo = null, traerActivo = null;
-  let extra = null;       // conversacion abierta desde "Nuevo mensaje" que aun no tiene mensajes
+  let extra = null;             // conversacion abierta desde "Nuevo mensaje" que aun no tiene mensajes
+  let verArchivados = false;    // la lista muestra los chats archivados en vez de los normales
   const lista = el("div", { class: "chat-lista" });
-  const panelChat = el("div", { class: "chat-panel" },
-    el("p", { class: "muted vacio" }, "Elige una conversación o usa «Nuevo mensaje»."));
+  const textoVacio = () => el("p", { class: "muted vacio" }, "Elige una conversación o usa «Nuevo mensaje».");
+  const panelChat = el("div", { class: "chat-panel" }, textoVacio());
   $("vista-mensajes").replaceChildren(el("div", { class: "chat-layout" }, lista, panelChat));
+  lista.addEventListener("scroll", cerrarMenusChat);
+
+  // --- acciones sobre un chat (todas son "solo para mi") ---
+  const cerrarActivo = () => { activo = null; traerActivo = null; panelChat.replaceChildren(textoVacio()); };
+  const recargarLista = async () => {
+    convs = await api("/api/mensajes");
+    pintarLista();
+    actualizarBadge();
+  };
+
+  const eliminarChat = async (c) => {
+    if (!confirm(`¿Eliminar tu chat con ${c.nombres}? Desaparecerá de tu lista y se borrarán tus mensajes; la otra persona conserva los suyos.`)) return;
+    try {
+      await api(`/api/mensajes/${c.id}`, { method: "DELETE" });
+      if (extra && extra.id === c.id) extra = null;
+      if (activo === c.id) cerrarActivo();
+      mostrarError("msg-app", null);
+      await recargarLista();
+    } catch (e) { mostrarError("msg-app", e); }
+  };
+
+  const archivarChat = async (c, valor) => {
+    try {
+      await api(`/api/chats/${c.id}/archivar`, { method: "POST", body: { archivado: valor } });
+      c.archivado = valor;
+      if (extra && extra.id === c.id) extra = null;
+      if (valor && activo === c.id) cerrarActivo();
+      mostrarError("msg-app", null);
+      await recargarLista();
+    } catch (e) { mostrarError("msg-app", e); }
+  };
 
   const pintarLista = () => {
-    const items = [...convs];
-    if (extra && !items.some((x) => x.id === extra.id)) items.unshift(extra);
-    const nuevo = el("button", { type: "button", class: "chat-nuevo",
-      onclick: () => nuevoMensaje().catch((e) => mostrarError("msg-app", e)) }, "✏️ Nuevo mensaje");
-    lista.replaceChildren(nuevo, ...(items.length ? items.map((c) => {
+    const todas = [...convs];
+    if (extra && !todas.some((x) => x.id === extra.id)) todas.unshift(extra);
+    const archivados = todas.filter((c) => c.archivado);
+    if (verArchivados && !archivados.length) verArchivados = false;
+    const items = verArchivados ? archivados : todas.filter((c) => !c.archivado);
+
+    const cabecera = [el("button", { type: "button", class: "chat-nuevo",
+      onclick: () => nuevoMensaje().catch((e) => mostrarError("msg-app", e)) }, "✏️ Nuevo mensaje")];
+    if (verArchivados) {
+      cabecera.push(el("button", { type: "button", class: "chat-arch sec",
+        onclick: () => { verArchivados = false; pintarLista(); } }, "← Volver a mis chats"));
+    } else if (archivados.length) {
+      cabecera.push(el("button", { type: "button", class: "chat-arch sec",
+        onclick: () => { verArchivados = true; pintarLista(); } }, `📦 Archivados (${archivados.length})`));
+    }
+
+    const filas = items.map((c) => {
       const item = el("button", { type: "button", class: "chat-item" + (c.id === activo ? " activo" : "") },
         avatar(c.nombres, true, c.foto),
         el("span", { class: "chat-meta" }, el("strong", {}, c.nombres), el("small", {}, c.ultimo || "Sin mensajes")),
         ...(c.no_leidos ? [el("span", { class: "badge" }, String(c.no_leidos))] : []));
       item.addEventListener("click", () => abrir(c).catch((e) => mostrarError("msg-app", e)));
-      return item;
-    }) : [el("p", { class: "muted vacio" }, "Aún no tienes conversaciones. Usa «Nuevo mensaje».")]));
+      // Esquina del chat: menu con Archivar / Eliminar
+      const opc = el("button", { type: "button", class: "chat-opc", title: "Opciones del chat",
+        "aria-label": `Opciones del chat con ${c.nombres}`, "aria-haspopup": "menu" }, "⋯");
+      opc.addEventListener("click", () => menuFlotante(opc, [
+        [c.archivado ? "Desarchivar chat" : "Archivar chat", () => archivarChat(c, !c.archivado)],
+        ["Eliminar chat", () => eliminarChat(c), "peligro"]]));
+      return el("div", { class: "chat-fila" }, item, opc);
+    });
+
+    lista.replaceChildren(...cabecera, ...(filas.length ? filas : [el("p", { class: "muted vacio" },
+      verArchivados ? "No tienes chats archivados." : "Aún no tienes conversaciones. Usa «Nuevo mensaje».")]));
   };
 
   const abrir = async (c) => {
@@ -1357,26 +1437,36 @@ async function cargarMensajes(abrirId = null) {
         pintarAdj();
         mostrarError("msg-app", null);
         await traer(true);
+        if (c.archivado) { c.archivado = false; await recargarLista(); }   // escribir saca el chat del archivo
       } catch (e) { mostrarError("msg-app", e); }
       enviar.disabled = false;
       inp.focus();
     });
 
-    // Eliminar la conversacion (solo para mí): desaparece de mi lista
-    const borrarChat = async () => {
-      if (!confirm(`¿Eliminar tu conversación con ${c.nombres}? Desaparecerá de tu lista; la otra persona conserva sus mensajes.`)) return;
+    // Vaciar chat (solo para mi): se borran los mensajes pero la conversacion sigue en mi lista
+    const vaciarChat = async () => {
+      if (!confirm(`¿Vaciar el chat con ${c.nombres}? Se borrarán todos los mensajes para ti; la otra persona conserva los suyos.`)) return;
       try {
-        await api(`/api/mensajes/${c.id}`, { method: "DELETE" });
+        await api(`/api/chats/${c.id}/vaciar`, { method: "POST" });
+        nodos.clear();
+        ultimoId = null;
+        caja.replaceChildren(el("p", { class: "muted vacio" }, "Chat vacío. ¡Escribe algo!"));
         mostrarError("msg-app", null);
-        await cargarMensajes();
-        actualizarBadge();
+        await recargarLista();
       } catch (e) { mostrarError("msg-app", e); }
     };
 
+    // Menu de la cabecera: Vaciar / Archivar / Eliminar
+    const opcChat = el("button", { type: "button", class: "chat-opc", title: "Opciones del chat",
+      "aria-label": "Opciones del chat", "aria-haspopup": "menu" }, "⋯");
+    opcChat.addEventListener("click", () => menuFlotante(opcChat, [
+      ["Vaciar chat", vaciarChat],
+      [c.archivado ? "Desarchivar chat" : "Archivar chat", () => archivarChat(c, !c.archivado)],
+      ["Eliminar chat", () => eliminarChat(c), "peligro"]]));
+
     panelChat.replaceChildren(
       el("div", { class: "chat-cab" }, avatar(c.nombres, true, c.foto), el("strong", {}, c.nombres),
-        el("span", { class: "espacio" }),
-        el("button", { type: "button", class: "mini peligro", onclick: borrarChat }, "🗑 Eliminar conversación")),
+        el("span", { class: "espacio" }), opcChat),
       caja, ...(c.puede_escribir === false ? [] : [vistaAdj]),
       c.puede_escribir === false ? el("p", { class: "muted aviso-chat" }, c.aviso) : form);
     pintarLista();
