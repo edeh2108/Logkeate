@@ -66,3 +66,9 @@ def crear_indices():
     db.files.create_index("owner")
     db.posts.create_index("archivo_id", sparse=True)
     db.messages.create_index("archivo_id", sparse=True)
+    # SMarket: articulos y "guardados"
+    db.market_items.create_index([("vendedor", 1), ("vendido", 1)])    # mis articulos y el limite de activos
+    db.market_items.create_index([("vendido", 1), ("categoria", 1), ("_id", -1)])   # explorar por categoria
+    db.market_items.create_index("precio")                             # filtros y orden por precio
+    db.market_saves.create_index([("user", 1), ("item", 1)], unique=True)   # un usuario guarda un articulo una sola vez
+    db.market_saves.create_index("item")

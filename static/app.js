@@ -75,7 +75,7 @@ async function subirImagen(f, maxLado = 1280) {
   return (await api("/api/imagenes", { method: "POST", form: fd })).id;
 }
 
-// Ventana flotante generica (nueva historia, visor de historias, reportes). Devuelve la funcion para cerrarla.
+// Ventana flotante generica (nueva historia, visor de historias, reportes, SMarket). Devuelve la funcion para cerrarla.
 function abrirModal(contenido, alCerrar) {
   const fondo = el("div", { class: "modal" });
   const tecla = (ev) => { if (ev.key === "Escape") cerrar(); };
@@ -198,7 +198,7 @@ $("btn-logout").addEventListener("click", async () => {
 /* ===================== Navegacion (menu izquierdo + historial del navegador) ===================== */
 let tabActual = "muro";
 let miId = null;   // id de mi cuenta (se llena al entrar)
-const CARGADORES = { muro: cargarPosts, buscar: async () => {}, amigos: cargarAmigos, mensajes: cargarMensajes, grupos: listarGrupos, perfil: cargarPerfil, config: cargarConfig };
+const CARGADORES = { muro: cargarPosts, buscar: async () => {}, amigos: cargarAmigos, mensajes: cargarMensajes, grupos: listarGrupos, market: cargarMarket, perfil: cargarPerfil, config: cargarConfig };
 
 // Marca una opcion del menu. tab = null => ninguna queda marcada (ej. al ver el muro de otra persona)
 function marcarMenu(tab) {
@@ -883,6 +883,291 @@ function abrirGrupo(id, empujar = true) {
   }).catch((e) => mostrarError("msg-app", e));
 }
 
+/* ===================== SMarket (marketplace entre sanmarquinos) ===================== */
+const MK_CATEGORIAS = { libros: "Libros y apuntes", utiles: "Útiles y materiales", tecnologia: "Tecnología",
+  ropa: "Ropa y accesorios", hogar: "Hogar y muebles", comida: "Comida", servicios: "Servicios y clases", otros: "Otros" };
+const MK_USO = { nuevo: "Nuevo", como_nuevo: "Como nuevo", usado: "Usado" };
+const MK_MAX_FOTOS = 4;
+
+// Filtros actuales: se conservan al salir y volver a SMarket
+const mk = { q: "", cat: "", min: "", max: "", orden: "recientes", vista: "todo" };
+let mkRecargar = async () => {};      // vuelve a cargar la lista visible (la reemplaza cargarMarket)
+let borradorChat = null;              // mensaje inicial al escribir al vendedor desde un articulo
+
+const soles = (n) => (n === 0 ? "Gratis" : "S/ " + n.toLocaleString("es-PE", {
+  minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 }));
+
+function hace(s) {
+  const seg = Math.max(0, (Date.now() - new Date(/[zZ]|[+-]\d\d:\d\d$/.test(s) ? s : s + "Z")) / 1000);
+  const min = Math.floor(seg / 60);
+  if (min < 1) return "hace un momento";
+  if (min < 60) return `hace ${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `hace ${h} h`;
+  const d = Math.floor(h / 24);
+  return d < 30 ? `hace ${d} d` : fecha(s).split(",")[0];
+}
+
+async function cargarMarket() {
+  const grid = el("div", { class: "mk-grid" });
+  const aviso = el("p", { class: "muted vacio", hidden: "" });
+  const mas = el("button", { type: "button", class: "sec separa", hidden: "" }, "Ver más artículos");
+  let pag = 0;
+
+  const textoVacio = () => ({
+    guardados: "Aún no guardaste artículos. Toca el corazón de un artículo para guardarlo.",
+    mios: "Aún no publicaste artículos. Usa «Vender algo» para empezar.",
+  }[mk.vista] || "No hay artículos con esos filtros. Prueba con otra búsqueda o categoría.");
+
+  const cargar = async (reiniciar = false) => {
+    if (reiniciar) { pag = 0; grid.replaceChildren(); }
+    mas.disabled = true;
+    const q = new URLSearchParams({ pag, vista: mk.vista, orden: mk.orden });
+    for (const k of ["q", "cat", "min", "max"]) if (mk[k]) q.set(k, mk[k]);
+    const r = await api("/api/market?" + q);
+    grid.append(...r.items.map((m) => tarjetaMarket(m)));
+    pag++;
+    mas.hidden = !r.hay_mas;
+    mas.disabled = false;
+    aviso.textContent = textoVacio();
+    aviso.hidden = grid.children.length > 0;
+  };
+  const alFallar = (e) => { mas.disabled = false; mostrarError("msg-app", e); };
+  mkRecargar = () => cargar(true);
+  mas.addEventListener("click", () => cargar().catch(alFallar));
+
+  // --- filtros ---
+  const buscar = el("input", { type: "search", class: "mk-buscar", placeholder: "Buscar en SMarket", "aria-label": "Buscar artículos" });
+  buscar.value = mk.q;
+  const cat = el("select", { "aria-label": "Categoría" }, el("option", { value: "" }, "Todas las categorías"),
+    ...Object.entries(MK_CATEGORIAS).map(([k, v]) => el("option", { value: k }, v)));
+  cat.value = mk.cat;
+  const orden = el("select", { "aria-label": "Ordenar por" },
+    el("option", { value: "recientes" }, "Más recientes"),
+    el("option", { value: "precio_asc" }, "Precio: menor a mayor"),
+    el("option", { value: "precio_desc" }, "Precio: mayor a menor"));
+  orden.value = mk.orden;
+  const min = el("input", { type: "number", min: "0", step: "any", placeholder: "Precio mínimo (S/)", "aria-label": "Precio mínimo" });
+  const max = el("input", { type: "number", min: "0", step: "any", placeholder: "Precio máximo (S/)", "aria-label": "Precio máximo" });
+  min.value = mk.min;
+  max.value = mk.max;
+
+  let t;
+  const aplicar = () => {
+    Object.assign(mk, { q: buscar.value.trim(), cat: cat.value, orden: orden.value, min: min.value, max: max.value });
+    cargar(true).catch(alFallar);
+  };
+  buscar.addEventListener("input", () => { clearTimeout(t); t = setTimeout(aplicar, 300); });
+  [cat, orden, min, max].forEach((c) => c.addEventListener("change", aplicar));
+
+  const vistas = { todo: "Explorar", guardados: "Guardados", mios: "Mis artículos" };
+  const claves = Object.keys(vistas);
+  const botonesVista = claves.map((k) => el("button", { type: "button", class: k === mk.vista ? "activo" : "",
+    onclick: () => {
+      mk.vista = k;
+      botonesVista.forEach((b, i) => b.classList.toggle("activo", claves[i] === k));
+      cargar(true).catch(alFallar);
+    } }, vistas[k]));
+
+  const vender = el("button", { type: "button", onclick: () => formularioVenta(() => {
+    mk.vista = "mios";
+    cargarMarket().catch((e) => mostrarError("msg-app", e));
+  }) }, "＋ Vender algo");
+
+  $("vista-market").replaceChildren(
+    el("div", { class: "card" },
+      el("div", { class: "mk-cab" },
+        el("div", {}, el("h2", {}, "SMarket"),
+          el("p", { class: "muted" }, "Compra y vende entre sanmarquinos: libros, apuntes, tecnología y más.")),
+        vender),
+      el("div", { class: "segmento tres separa" }, ...botonesVista),
+      el("div", { class: "mk-filtros separa" }, buscar, cat, orden, min, max)),
+    grid, aviso, mas);
+  await cargar(true);
+}
+
+function botonGuardar(m, alCambiar) {
+  const b = el("button", { type: "button", class: "mk-guardar", title: "Guardar", "aria-label": "Guardar artículo" });
+  const pintar = () => {
+    b.textContent = m.guardado ? "❤️" : "🤍";
+    b.setAttribute("aria-pressed", String(m.guardado));
+  };
+  pintar();
+  b.addEventListener("click", async (ev) => {
+    ev.stopPropagation();                // no abrir el detalle al guardar
+    try {
+      m.guardado = (await api(`/api/market/${m.id}/guardar`, { method: "POST" })).guardado;
+      pintar();
+      if (alCambiar) alCambiar();
+    } catch (e) { mostrarError("msg-app", e); }
+  });
+  return b;
+}
+
+function tarjetaMarket(m) {
+  const abrir = () => detalleMarket(m.id);
+  // En "Guardados", quitar el corazon saca el articulo de la lista
+  const guardar = botonGuardar(m, () => { if (mk.vista === "guardados") mkRecargar().catch((e) => mostrarError("msg-app", e)); });
+  return el("div", { class: "mk-card" + (m.vendido ? " vendido" : ""), role: "button", tabindex: "0",
+    "aria-label": `${m.titulo}, ${soles(m.precio)}`, onclick: abrir,
+    onkeydown: (ev) => { if ((ev.key === "Enter" || ev.key === " ") && ev.target === ev.currentTarget) { ev.preventDefault(); abrir(); } } },
+    el("div", { class: "mk-foto" },
+      el("img", { src: `/api/imagenes/${m.imagenes[0]}`, alt: "", loading: "lazy", decoding: "async" }),
+      ...(m.vendido ? [el("span", { class: "mk-sello" }, "Vendido")] : []),
+      ...(m.mio ? [] : [guardar])),
+    el("div", { class: "mk-info" },
+      el("strong", { class: "mk-precio" }, soles(m.precio)),
+      el("span", { class: "mk-titulo" }, m.titulo),
+      el("small", { class: "muted" }, `${m.lugar || m.vendedor.facultad || "UNMSM"} · ${hace(m.fecha)}`)));
+}
+
+async function detalleMarket(id) {
+  const caja = el("div", { class: "modal-caja mk-detalle" }, el("p", { class: "muted vacio" }, "Cargando…"));
+  let cambio = false;
+  const cerrar = abrirModal(caja, () => { if (cambio) mkRecargar().catch((e) => mostrarError("msg-app", e)); });
+  try {
+    pintarDetalle(caja, await api(`/api/market/${id}`), cerrar, () => { cambio = true; });
+  } catch (e) {
+    caja.replaceChildren(el("p", { class: "error" }, e.message), el("button", { type: "button", onclick: () => cerrar() }, "Cerrar"));
+  }
+}
+
+function pintarDetalle(caja, m, cerrar, marcarCambio) {
+  const aviso = el("p", { class: "error", role: "alert" });
+  const falla = (e) => { aviso.textContent = e.message; };
+  const recargar = async () => {
+    marcarCambio();
+    pintarDetalle(caja, await api(`/api/market/${m.id}`), cerrar, marcarCambio);
+  };
+
+  // Galeria: foto grande + miniaturas
+  const grande = el("img", { class: "mk-grande", src: `/api/imagenes/${m.imagenes[0]}`, alt: m.titulo });
+  const minis = m.imagenes.length > 1 ? el("div", { class: "mk-minis" }, ...m.imagenes.map((fid, i) =>
+    el("button", { type: "button", class: "mk-mini" + (i === 0 ? " activa" : ""), "aria-label": `Foto ${i + 1}`,
+      onclick: () => {
+        grande.src = `/api/imagenes/${fid}`;
+        [...minis.children].forEach((x, j) => x.classList.toggle("activa", j === i));
+      } }, el("img", { src: `/api/imagenes/${fid}`, alt: "" })))) : null;
+
+  const v = m.vendedor;
+  const acciones = [];
+  const contacto = [];
+  if (m.mio) {
+    acciones.push(
+      el("button", { type: "button", onclick: async () => {
+        try { await api(`/api/market/${m.id}/vendido`, { method: "PUT", body: { vendido: !m.vendido } }); await recargar(); }
+        catch (e) { falla(e); }
+      } }, m.vendido ? "Marcar como disponible" : "Marcar como vendido"),
+      el("button", { type: "button", class: "peligro", onclick: async () => {
+        if (!confirm("¿Eliminar este artículo? No se puede deshacer.")) return;
+        try { await api(`/api/market/${m.id}`, { method: "DELETE" }); marcarCambio(); cerrar(); }
+        catch (e) { falla(e); }
+      } }, "🗑 Eliminar"));
+  } else {
+    // Los mensajes son solo entre amigos: si aun no lo son, se ofrece agregar al vendedor
+    const rel = v.relacion || { estado: "INEXISTENTE" };
+    const evento = async (ev) => {
+      try { await api(`/api/amistad/${v.id}/${ev}`, { method: "POST" }); actualizarBadge(); await recargar(); }
+      catch (e) { falla(e); }
+    };
+    if (rel.estado === "ACEPTADA") {
+      acciones.push(el("button", { type: "button", onclick: () => {
+        borradorChat = `Hola, me interesa tu artículo «${m.titulo}» (${soles(m.precio)}). ¿Sigue disponible?`;
+        cerrar();
+        abrirMensajes(v.id);
+      } }, "💬 Enviar mensaje"));
+    } else if (rel.estado === "INEXISTENTE" || rel.estado === "RECHAZADA") {
+      contacto.push(el("p", { class: "muted" }, "Para escribirle al vendedor primero deben ser amigos."),
+        el("button", { type: "button", class: "mini", onclick: () => evento("enviar") }, "Enviar solicitud de amistad"));
+    } else if (rel.estado === "PENDIENTE") {
+      if (rel.emisor_soy_yo) contacto.push(el("p", { class: "muted" }, "Solicitud enviada. Cuando el vendedor la acepte, podrás escribirle."));
+      else contacto.push(el("p", { class: "muted" }, "El vendedor te envió una solicitud de amistad."),
+        el("button", { type: "button", class: "mini", onclick: () => evento("aceptar") }, "Aceptar solicitud"));
+    } else {
+      contacto.push(el("p", { class: "muted" }, "No puedes escribirle a este vendedor."));
+    }
+    acciones.push(el("button", { type: "button", class: "sec", onclick: async () => {
+      try { await api(`/api/market/${m.id}/guardar`, { method: "POST" }); await recargar(); }
+      catch (e) { falla(e); }
+    } }, m.guardado ? "❤️ Guardado" : "🤍 Guardar"));
+  }
+
+  caja.replaceChildren(el("div", { class: "mk-det-grid" },
+    el("div", { class: "mk-galeria" }, grande, ...(minis ? [minis] : [])),
+    el("div", { class: "mk-det-info" },
+      el("div", { class: "mk-det-cab" }, el("h2", {}, m.titulo),
+        el("button", { type: "button", class: "mini sec", "aria-label": "Cerrar", onclick: () => cerrar() }, "✕")),
+      el("p", { class: "mk-precio grande" }, soles(m.precio)),
+      ...(m.vendido ? [el("span", { class: "estado BLOQUEADA" }, "Vendido")] : []),
+      el("p", { class: "muted" }, `${MK_CATEGORIAS[m.categoria]} · ${MK_USO[m.uso]} · publicado ${hace(m.fecha)}`),
+      ...(m.lugar ? [el("p", {}, `📍 ${m.lugar}`)] : []),
+      ...(m.descripcion ? [el("p", { class: "texto" }, m.descripcion)] : []),
+      el("div", { class: "autor separa" }, avatar(v.nombres, false, v.foto),
+        el("div", {}, el("button", { type: "button", class: "nombre-link",
+          onclick: () => { cerrar(); abrirMuro(v.id); } }, m.mio ? "Tú" : v.nombres),
+          el("span", { class: "muted" }, v.facultad ? `Vendedor · ${v.facultad}` : "Vendedor"))),
+      ...(contacto.length ? [el("div", { class: "mk-contacto" }, ...contacto)] : []),
+      el("div", { class: "acciones" }, ...acciones),
+      aviso)));
+}
+
+// Ventana para publicar un articulo (1 a 4 fotos)
+function formularioVenta(alCrear) {
+  const campo = (etiqueta, control) => el("label", {}, etiqueta, control);
+  const titulo = el("input", { maxlength: "80", placeholder: "¿Qué vendes?", required: "" });
+  const precio = el("input", { type: "number", min: "0", max: "100000", step: "0.01", inputmode: "decimal",
+    placeholder: "0 para regalarlo", required: "" });
+  const cat = el("select", { required: "" }, el("option", { value: "" }, "Elige una categoría…"),
+    ...Object.entries(MK_CATEGORIAS).map(([k, v]) => el("option", { value: k }, v)));
+  const uso = el("select", {}, ...Object.entries(MK_USO).map(([k, v]) => el("option", { value: k }, v)));
+  const lugar = el("input", { maxlength: "80", placeholder: "Ej. Puerta 3 de la facultad" });
+  const desc = el("textarea", { maxlength: "1000", placeholder: "Describe el artículo: estado, medidas, motivo de venta…" });
+
+  const fotos = [];
+  const vista = el("div", { class: "preview", hidden: "" });
+  const fotoIn = el("input", { type: "file", accept: "image/png,image/jpeg,image/gif,image/webp", multiple: "", hidden: "" });
+  const agregar = el("button", { type: "button", class: "sec mini", onclick: () => fotoIn.click() }, "📷 Agregar fotos");
+  const pintarFotos = () => {
+    vista.replaceChildren(...fotos.map((f, i) => el("div", { class: "item" },
+      el("img", { src: URL.createObjectURL(f), alt: `Foto ${i + 1}` }),
+      el("button", { type: "button", class: "sec mini", onclick: () => { fotos.splice(i, 1); pintarFotos(); } }, "Quitar"))));
+    vista.hidden = !fotos.length;
+    agregar.hidden = fotos.length >= MK_MAX_FOTOS;
+  };
+  fotoIn.addEventListener("change", () => {
+    const nuevas = [...fotoIn.files];
+    fotoIn.value = "";
+    for (const f of nuevas) if (fotos.length < MK_MAX_FOTOS) fotos.push(f);
+    pintarFotos();
+  });
+
+  const msg = el("p", { class: "error", role: "alert" });
+  const publicar = el("button", { type: "submit" }, "Publicar en SMarket");
+  const cancelar = el("button", { type: "button", class: "sec" }, "Cancelar");
+  const form = el("form", { class: "mk-form" },
+    campo("Título", titulo), campo("Precio (S/)", precio), campo("Categoría", cat), campo("Estado", uso),
+    campo("Lugar de entrega", lugar), campo("Descripción", desc),
+    el("div", {}, el("strong", {}, `Fotos (1 a ${MK_MAX_FOTOS})`), vista, agregar, fotoIn),
+    msg, el("div", { class: "barra" }, publicar, cancelar));
+  const cerrar = abrirModal(el("div", { class: "modal-caja" }, el("h2", {}, "Vender algo"), form));
+  cancelar.addEventListener("click", () => cerrar());
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!fotos.length) { msg.textContent = "Agrega al menos una foto"; return; }
+    publicar.disabled = true;
+    msg.textContent = "";
+    try {
+      const imagenes = [];
+      for (const f of fotos) imagenes.push(await subirImagen(f));
+      await api("/api/market", { method: "POST", body: { titulo: titulo.value, precio: precio.value,
+        categoria: cat.value, uso: uso.value, lugar: lugar.value, descripcion: desc.value, imagenes } });
+      cerrar();
+      alCrear();
+    } catch (e) { msg.textContent = e.message; publicar.disabled = false; }
+  });
+}
+
 /* ===================== Mensajes directos (solo entre amigos) ===================== */
 let sondeo = null;            // temporizador que actualiza el chat abierto
 let badgeIniciado = false;
@@ -914,21 +1199,29 @@ function abrirMensajes(id, empujar = true) {
 
 async function cargarMensajes(abrirId = null) {
   let convs = [], activo = null, traerActivo = null;
+  let extra = null;       // conversacion abierta desde "Nuevo mensaje" que aun no tiene mensajes
   const lista = el("div", { class: "chat-lista" });
   const panelChat = el("div", { class: "chat-panel" },
-    el("p", { class: "muted vacio" }, "Elige un amigo para empezar a chatear."));
+    el("p", { class: "muted vacio" }, "Elige una conversación o usa «Nuevo mensaje»."));
   $("vista-mensajes").replaceChildren(el("div", { class: "chat-layout" }, lista, panelChat));
 
-  const pintarLista = () => lista.replaceChildren(...(convs.length ? convs.map((c) => {
-    const item = el("button", { type: "button", class: "chat-item" + (c.id === activo ? " activo" : "") },
-      avatar(c.nombres, true, c.foto),
-      el("span", { class: "chat-meta" }, el("strong", {}, c.nombres), el("small", {}, c.ultimo || "Sin mensajes")),
-      ...(c.no_leidos ? [el("span", { class: "badge" }, String(c.no_leidos))] : []));
-    item.addEventListener("click", () => abrir(c).catch((e) => mostrarError("msg-app", e)));
-    return item;
-  }) : [el("p", { class: "muted vacio" }, "Agrega amigos para poder escribirles.")]));
+  const pintarLista = () => {
+    const items = [...convs];
+    if (extra && !items.some((x) => x.id === extra.id)) items.unshift(extra);
+    const nuevo = el("button", { type: "button", class: "chat-nuevo",
+      onclick: () => nuevoMensaje().catch((e) => mostrarError("msg-app", e)) }, "✏️ Nuevo mensaje");
+    lista.replaceChildren(nuevo, ...(items.length ? items.map((c) => {
+      const item = el("button", { type: "button", class: "chat-item" + (c.id === activo ? " activo" : "") },
+        avatar(c.nombres, true, c.foto),
+        el("span", { class: "chat-meta" }, el("strong", {}, c.nombres), el("small", {}, c.ultimo || "Sin mensajes")),
+        ...(c.no_leidos ? [el("span", { class: "badge" }, String(c.no_leidos))] : []));
+      item.addEventListener("click", () => abrir(c).catch((e) => mostrarError("msg-app", e)));
+      return item;
+    }) : [el("p", { class: "muted vacio" }, "Aún no tienes conversaciones. Usa «Nuevo mensaje».")]));
+  };
 
   const abrir = async (c) => {
+    if (!convs.some((x) => x.id === c.id)) extra = c;
     activo = c.id;
     traerActivo = null;
     let ultimoId = null;
@@ -936,6 +1229,7 @@ async function cargarMensajes(abrirId = null) {
     const caja = el("div", { class: "chat-msgs", role: "log" });
     const inp = el("input", { placeholder: "Escribe un mensaje…", maxlength: "1000" });
     const enviar = el("button", { type: "submit" }, "Enviar");
+    if (borradorChat) { inp.value = borradorChat; borradorChat = null; }   // viene de un articulo de SMarket
 
     // --- adjuntos (foto o archivo) ---
     const vistaAdj = el("div", { class: "chat-adj", hidden: "" });
@@ -1068,20 +1362,21 @@ async function cargarMensajes(abrirId = null) {
       inp.focus();
     });
 
-    // Eliminar el chat completo (solo para mí)
+    // Eliminar la conversacion (solo para mí): desaparece de mi lista
     const borrarChat = async () => {
-      if (!confirm(`¿Eliminar tu chat con ${c.nombres}? Se borrará solo de tu cuenta; la otra persona conserva sus mensajes.`)) return;
+      if (!confirm(`¿Eliminar tu conversación con ${c.nombres}? Desaparecerá de tu lista; la otra persona conserva sus mensajes.`)) return;
       try {
         await api(`/api/mensajes/${c.id}`, { method: "DELETE" });
         mostrarError("msg-app", null);
         await cargarMensajes();
+        actualizarBadge();
       } catch (e) { mostrarError("msg-app", e); }
     };
 
     panelChat.replaceChildren(
       el("div", { class: "chat-cab" }, avatar(c.nombres, true, c.foto), el("strong", {}, c.nombres),
         el("span", { class: "espacio" }),
-        el("button", { type: "button", class: "mini peligro", onclick: borrarChat }, "🗑 Eliminar chat")),
+        el("button", { type: "button", class: "mini peligro", onclick: borrarChat }, "🗑 Eliminar conversación")),
       caja, ...(c.puede_escribir === false ? [] : [vistaAdj]),
       c.puede_escribir === false ? el("p", { class: "muted aviso-chat" }, c.aviso) : form);
     pintarLista();
@@ -1092,6 +1387,33 @@ async function cargarMensajes(abrirId = null) {
     traerActivo = async (conCambios) => { await traer(); if (conCambios) await sincronizar(); };
     inp.focus();
     actualizarBadge();
+  };
+
+  // Selector de amigos para empezar una conversacion nueva
+  const nuevoMensaje = async () => {
+    const d = await api("/api/amigos");
+    const buscar = el("input", { type: "search", placeholder: "Buscar amigo…", "aria-label": "Buscar amigo" });
+    const cont = el("div", { class: "chat-picker" });
+    const pintar = () => {
+      const t = buscar.value.trim().toLowerCase();
+      const l = d.amigos.filter((a) => a.nombres.toLowerCase().includes(t));
+      cont.replaceChildren(...(l.length ? l.map((a) => {
+        const b = el("button", { type: "button", class: "chat-item" }, avatar(a.nombres, true, a.foto),
+          el("span", { class: "chat-meta" }, el("strong", {}, a.nombres)));
+        b.addEventListener("click", () => abrir(convs.find((x) => x.id === a.id) ||
+          { id: a.id, nombres: a.nombres, foto: a.foto, puede_escribir: true, aviso: "" })
+          .catch((e) => mostrarError("msg-app", e)));
+        return b;
+      }) : [el("p", { class: "muted vacio" }, d.amigos.length ? "Nadie coincide con tu búsqueda." : "Aún no tienes amigos para escribirles.")]));
+    };
+    buscar.addEventListener("input", pintar);
+    activo = null;
+    traerActivo = null;
+    panelChat.replaceChildren(el("div", { class: "chat-cab" }, el("strong", {}, "Nuevo mensaje")),
+      el("div", { class: "chat-buscar" }, buscar), cont);
+    pintarLista();
+    pintar();
+    buscar.focus();
   };
 
   // Cada 4 s: mensajes nuevos del chat abierto. Cada 12 s: cambios en mensajes y lista de conversaciones.
@@ -1110,7 +1432,11 @@ async function cargarMensajes(abrirId = null) {
   detenerSondeo();
   sondeo = setInterval(tick, 4000);
   if (abrirId) {
-    const c = convs.find((x) => x.id === abrirId);
+    let c = convs.find((x) => x.id === abrirId);
+    if (!c) {                                     // amigo sin conversacion todavia (ej. boton "Mensaje" del perfil)
+      const a = (await api("/api/amigos")).amigos.find((x) => x.id === abrirId);
+      if (a) c = { id: a.id, nombres: a.nombres, foto: a.foto, puede_escribir: true, aviso: "" };
+    }
     if (c) await abrir(c);
   }
 }

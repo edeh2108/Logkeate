@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import time
@@ -1027,6 +1028,213 @@ def foto_grupo(gid):
     return jsonify(resumen_grupo(db.groups.find_one({"_id": g["_id"]}), yo()))
 
 
+# ---------- SMarket (marketplace entre sanmarquinos) ----------
+MARKET_CATEGORIAS = {"libros", "utiles", "tecnologia", "ropa", "hogar", "comida", "servicios", "otros"}
+MARKET_USO = {"nuevo", "como_nuevo", "usado"}
+MARKET_MAX_FOTOS = 4
+MARKET_MAX_ACTIVOS = 30          # articulos disponibles al mismo tiempo por persona
+MARKET_POR_PAGINA = 12
+MARKET_PRECIO_MAX = 100000
+
+
+def _precio(v):
+    try:
+        p = float(str(v).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        raise ErrorApi("Precio invalido")
+    if not math.isfinite(p) or not 0 <= p <= MARKET_PRECIO_MAX:
+        raise ErrorApi(f"El precio debe estar entre 0 y {MARKET_PRECIO_MAX}")
+    return round(p, 2)
+
+
+def _num_opcional(v):
+    try:
+        x = float(str(v).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _vendedores_que_me_bloquearon(me_id):
+    return [ObjectId(k) for k, v in servicios.relaciones_con(me_id).items()
+            if v["estado"] == "BLOQUEADA" and v.get("bloqueado_por") != me_id]
+
+
+def serializar_market(docs):
+    """Articulos listos para el frontend (vendedores y guardados con solo 2 consultas)."""
+    me_id = yo()
+    ids = [m["_id"] for m in docs]
+    vend = {u["_id"]: u for u in db.users.find({"_id": {"$in": list({m["vendedor"] for m in docs})}},
+                                                {"nombres": 1, "facultad": 1, "foto_id": 1})}
+    guardados = {s["item"] for s in db.market_saves.find({"user": me_id, "item": {"$in": ids}}, {"item": 1})}
+    out = []
+    for m in docs:
+        u = vend.get(m["vendedor"], {})
+        out.append({"id": str(m["_id"]), "titulo": m["titulo"], "precio": m["precio"],
+                    "categoria": m["categoria"], "uso": m["uso"], "descripcion": m.get("descripcion", ""),
+                    "lugar": m.get("lugar", ""), "imagenes": [str(i) for i in m.get("imagenes", [])],
+                    "fecha": m["creado"].isoformat(), "vendido": bool(m.get("vendido")),
+                    "mio": m["vendedor"] == me_id, "guardado": m["_id"] in guardados,
+                    "vendedor": {"id": str(m["vendedor"]), "nombres": u.get("nombres", "Usuario"),
+                                 "facultad": u.get("facultad"),
+                                 "foto": str(u["foto_id"]) if u.get("foto_id") else None}})
+    return out
+
+
+def _market_item(mid):
+    """El articulo; si el vendedor te bloqueo, no existe para ti (igual que con los perfiles)."""
+    m = db.market_items.find_one({"_id": oid(mid)})
+    if not m:
+        raise ErrorApi("Articulo no encontrado", 404)
+    if m["vendedor"] != yo():
+        doc = db.friend_requests.find_one({"par": servicios.clave_par(yo(), m["vendedor"])},
+                                          {"estado": 1, "bloqueado_por": 1})
+        if doc and doc["estado"] == "BLOQUEADA" and doc.get("bloqueado_por") != yo():
+            raise ErrorApi("Articulo no encontrado", 404)
+    return m
+
+
+@app.get("/api/market")
+@login_required
+def market_listar():
+    """?vista=todo|guardados|mios &q= &cat= &min= &max= &orden=recientes|precio_asc|precio_desc &pag=0"""
+    me_id = yo()
+    a = request.args
+    try:
+        pag = min(max(int(a.get("pag", 0)), 0), 200)
+    except ValueError:
+        pag = 0
+    filtro = {}
+    vista = a.get("vista", "todo")
+    if vista == "mios":
+        filtro["vendedor"] = me_id                              # mis articulos: disponibles y vendidos
+    else:
+        filtro["vendedor"] = {"$nin": _vendedores_que_me_bloquearon(me_id)}
+        filtro["vendido"] = False
+        if vista == "guardados":
+            ids = [s["item"] for s in db.market_saves.find({"user": me_id}, {"item": 1}).limit(500)]
+            filtro["_id"] = {"$in": ids}
+    q = str(a.get("q", "")).strip()[:60]
+    if q:
+        rx = {"$regex": re.escape(q), "$options": "i"}         # re.escape evita inyectar expresiones regulares
+        filtro["$or"] = [{"titulo": rx}, {"descripcion": rx}]
+    cat = a.get("cat", "")
+    if cat:
+        if cat not in MARKET_CATEGORIAS:
+            raise ErrorApi("Categoria invalida")
+        filtro["categoria"] = cat
+    rango = {}
+    pmin, pmax = _num_opcional(a.get("min")), _num_opcional(a.get("max"))
+    if pmin is not None:
+        rango["$gte"] = pmin
+    if pmax is not None:
+        rango["$lte"] = pmax
+    if rango:
+        filtro["precio"] = rango
+    orden = {"precio_asc": [("precio", 1), ("_id", -1)],
+             "precio_desc": [("precio", -1), ("_id", -1)]}.get(a.get("orden"), [("_id", -1)])
+    n = MARKET_POR_PAGINA
+    docs = list(db.market_items.find(filtro).sort(orden).skip(pag * n).limit(n + 1))
+    return jsonify(items=serializar_market(docs[:n]), hay_mas=len(docs) > n)
+
+
+@app.get("/api/market/<mid>")
+@login_required
+def market_ver(mid):
+    m = _market_item(mid)
+    out = serializar_market([m])[0]
+    if not out["mio"]:                                   # para saber si se puede escribir al vendedor
+        doc = db.friend_requests.find_one({"par": servicios.clave_par(yo(), m["vendedor"])})
+        out["vendedor"]["relacion"] = resumen_relacion(yo(), doc)
+    return jsonify(out)
+
+
+@app.post("/api/market")
+@login_required
+def market_crear():
+    d = datos()
+    titulo = " ".join(str(d.get("titulo", "")).split())
+    if not 3 <= len(titulo) <= 80:
+        raise ErrorApi("El titulo debe tener entre 3 y 80 caracteres")
+    precio = _precio(d.get("precio"))
+    categoria = str(d.get("categoria", ""))
+    if categoria not in MARKET_CATEGORIAS:
+        raise ErrorApi("Elige una categoria")
+    uso = str(d.get("uso", ""))
+    if uso not in MARKET_USO:
+        raise ErrorApi("Elige el estado del articulo")
+    descripcion = str(d.get("descripcion", "")).strip()
+    if len(descripcion) > 1000:
+        raise ErrorApi("La descripcion no puede pasar de 1000 caracteres")
+    lugar = " ".join(str(d.get("lugar", "")).split())[:80]
+    fotos = d.get("imagenes")
+    if not isinstance(fotos, list) or not 1 <= len(fotos) <= MARKET_MAX_FOTOS:
+        raise ErrorApi(f"Agrega entre 1 y {MARKET_MAX_FOTOS} fotos")
+    imgs = [oid(x) for x in fotos]
+    if len(set(imgs)) != len(imgs):
+        raise ErrorApi("Hay fotos repetidas")
+    # Deben ser mis imagenes y no caducar (las de historias llevan `expira`)
+    if db.images.count_documents({"_id": {"$in": imgs}, "owner": yo(), "expira": {"$exists": False}}) != len(imgs):
+        raise ErrorApi("Imagen invalida")
+    if db.market_items.count_documents({"vendedor": yo(), "vendido": False}) >= MARKET_MAX_ACTIVOS:
+        raise ErrorApi(f"Ya tienes {MARKET_MAX_ACTIVOS} articulos disponibles. Marca alguno como vendido o eliminalo.")
+    doc = {"vendedor": yo(), "titulo": titulo, "precio": precio, "categoria": categoria, "uso": uso,
+           "descripcion": descripcion, "lugar": lugar, "imagenes": imgs, "vendido": False,
+           "creado": datetime.now(timezone.utc)}
+    db.market_items.insert_one(doc)                      # agrega doc["_id"]
+    return jsonify(serializar_market([doc])[0]), 201
+
+
+@app.put("/api/market/<mid>/vendido")
+@login_required
+def market_vendido(mid):
+    """Solo el vendedor: marca el articulo como vendido o vuelve a ponerlo disponible."""
+    m = db.market_items.find_one({"_id": oid(mid)})
+    if not m:
+        raise ErrorApi("Articulo no encontrado", 404)
+    if m["vendedor"] != yo():
+        raise ErrorApi("Solo el vendedor puede cambiar este articulo", 403)
+    vendido = datos().get("vendido", True) is True
+    if not vendido and db.market_items.count_documents({"vendedor": yo(), "vendido": False}) >= MARKET_MAX_ACTIVOS:
+        raise ErrorApi(f"Ya tienes {MARKET_MAX_ACTIVOS} articulos disponibles")
+    db.market_items.update_one({"_id": m["_id"]}, {"$set": {"vendido": vendido}})
+    m["vendido"] = vendido
+    return jsonify(serializar_market([m])[0])
+
+
+@app.delete("/api/market/<mid>")
+@login_required
+def market_borrar(mid):
+    """Solo el vendedor. Se borran tambien sus fotos y los 'guardados' de otras personas."""
+    m = db.market_items.find_one({"_id": oid(mid)})
+    if not m:
+        raise ErrorApi("Articulo no encontrado", 404)
+    if m["vendedor"] != yo():
+        raise ErrorApi("Solo el vendedor puede eliminar este articulo", 403)
+    db.market_saves.delete_many({"item": m["_id"]})
+    if m.get("imagenes"):
+        db.images.delete_many({"_id": {"$in": m["imagenes"]}, "owner": yo()})
+    db.market_items.delete_one({"_id": m["_id"]})
+    return jsonify(ok=True)
+
+
+@app.post("/api/market/<mid>/guardar")
+@login_required
+def market_guardar(mid):
+    """Alterna 'guardado' (un par usuario-articulo sin repeticiones, como los 'me gusta')."""
+    m = _market_item(mid)
+    clave = {"user": yo(), "item": m["_id"]}
+    if db.market_saves.delete_one(clave).deleted_count:
+        guardado = False
+    else:
+        try:
+            db.market_saves.insert_one({**clave, "creado": datetime.now(timezone.utc)})
+        except DuplicateKeyError:
+            pass
+        guardado = True
+    return jsonify(guardado=guardado)
+
+
 # ---------- mensajes directos (solo entre amigos) ----------
 MAX_MSG = 1000
 MSG_POR_MINUTO = 20
@@ -1042,12 +1250,13 @@ def exigir_amistad(otro_id):
 
 
 def contactos_chat(me_id):
-    """Mis amigos y quienes tienen mensajes VISIBLES para mi (un chat que elimine deja de aparecer
-    si ya no son amigos; un bloqueo o eliminar la amistad NO borra el historial)."""
+    """Personas con las que tengo mensajes VISIBLES. Una conversacion eliminada desaparece de la lista
+    (la amistad no cambia: para volver a escribir se usa "Nuevo mensaje"). Si la otra persona escribe
+    de nuevo, la conversacion reaparece, pero solo con los mensajes nuevos. Un bloqueo o eliminar la
+    amistad NO borra el historial."""
     vis = {"borrado_para": {"$ne": me_id}}
-    previos = set(db.messages.distinct("emisor", {"receptor": me_id, **vis})) | \
-        set(db.messages.distinct("receptor", {"emisor": me_id, **vis}))
-    return list(set(servicios.vecinos(me_id)) | previos)
+    return list(set(db.messages.distinct("emisor", {"receptor": me_id, **vis})) |
+                set(db.messages.distinct("receptor", {"emisor": me_id, **vis})))
 
 
 def estado_chat(me_id, doc):
@@ -1115,9 +1324,9 @@ def purgar_mensajes(par, a, b):
 @app.get("/api/mensajes")
 @login_required
 def conversaciones():
-    """Una conversacion por amigo, con el ultimo mensaje y los no leidos."""
+    """Una conversacion por persona con mensajes visibles, con el ultimo mensaje y los no leidos."""
     me_id = yo()
-    amigos_ids = contactos_chat(me_id)          # amigos + personas con historial (aunque haya bloqueo)
+    amigos_ids = contactos_chat(me_id)          # solo quienes tienen mensajes visibles para mi
     rels = servicios.relaciones_con(me_id)
     pares = {servicios.clave_par(me_id, a): a for a in amigos_ids}
     ultimos = {d["_id"]: d["m"] for d in db.messages.aggregate([
@@ -1141,7 +1350,7 @@ def conversaciones():
                     "no_leidos": sin_leer.get(a, 0),
                     **estado_chat(me_id, rels.get(str(a)))})
     out.sort(key=lambda c: c["nombres"].lower())
-    out.sort(key=lambda c: c["fecha"] or "", reverse=True)       # recientes primero, sin mensajes al final
+    out.sort(key=lambda c: c["fecha"] or "", reverse=True)       # recientes primero
     return jsonify(out)
 
 
@@ -1281,7 +1490,8 @@ def borrar_mensaje(otro, mid):
 @app.delete("/api/mensajes/<otro>")
 @login_required
 def borrar_conversacion(otro):
-    """Elimina TODO el chat solo para mi. La otra persona conserva sus mensajes; si ambos lo eliminan, se purga."""
+    """Elimina la CONVERSACION solo para mi: desaparece de mi lista. La otra persona conserva sus mensajes;
+    si ambos la eliminan, se purga de verdad. Sigo pudiendo escribirle desde "Nuevo mensaje" si somos amigos."""
     otro_id = oid(otro)
     if otro_id == yo():
         raise ErrorApi("No puedes escribirte a ti mismo")
