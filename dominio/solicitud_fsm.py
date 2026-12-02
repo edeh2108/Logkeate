@@ -70,6 +70,8 @@ class Solicitud:
             self.emisor, self.receptor = actor, otro
         if ev == Ev.BLOQUEAR:
             self.bloqueado_por = actor
+            if self.emisor is None:              # bloqueo sin solicitud previa
+                self.emisor, self.receptor = actor, otro
         if destino == E.INEXISTENTE:
             self.bloqueado_por = None
         self.historial.append({

@@ -74,3 +74,6 @@ def crear_indices():
     db.market_items.create_index("precio")                             # filtros y orden por precio
     db.market_saves.create_index([("user", 1), ("item", 1)], unique=True)   # un usuario guarda un articulo una sola vez
     db.market_saves.create_index("item")
+    db.posts.create_index([("autor", 1), ("_id", -1)])
+    db.posts.create_index([("grupo_id", 1), ("_id", -1)])
+    db.groups.create_index([("creado", -1)])

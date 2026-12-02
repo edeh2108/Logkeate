@@ -1,7 +1,3 @@
-"""Arboles: comentarios anidados y jerarquia academica.
-Una lista plana (cada elemento con parent_id) se convierte en arbol en O(n)."""
-
-
 def construir_arbol_comentarios(docs: list, likes=None, mios=None, fotos=None) -> list:
     likes, mios, fotos = likes or {}, mios or set(), fotos or {}
     nodos = {

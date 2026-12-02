@@ -1,6 +1,7 @@
 import math
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone, timedelta
 from functools import wraps
@@ -36,8 +37,7 @@ try:
 except ImportError:
     pass
 
-crear_indices()
-
+threading.Thread(target=crear_indices, daemon=True).start()
 
 # ---------- utilidades ----------
 class ErrorApi(Exception):
@@ -428,7 +428,8 @@ def grados(otro):
     d = db.users.find_one({"_id": destino}, {"nombres": 1})
     if not d:
         raise ErrorApi("Usuario no encontrado", 404)
-    dist, camino = grafo.grados_de_separacion(yo(), destino, servicios.vecinos, max_prof=6)
+    ady = servicios.grafo_amistades()
+    dist, camino = grafo.grados_de_separacion(yo(), destino, lambda v: ady.get(v, ()), max_prof=6)
     if dist is None:
         return jsonify(distancia=None, camino=[], mensaje="Sin conexion (hasta 6 grados)")
     nombres = {u["_id"]: u["nombres"] for u in db.users.find({"_id": {"$in": camino}}, {"nombres": 1})}
@@ -1339,9 +1340,10 @@ def conversaciones():
     rels = servicios.relaciones_con(me_id)
     prefs = {p["otro"]: p for p in db.chat_prefs.find({"user": me_id})}
     pares = {servicios.clave_par(me_id, a): a for a in amigos_ids}
-    ultimos = {d["_id"]: d["m"] for d in db.messages.aggregate([
-        {"$match": {"par": {"$in": list(pares)}, "borrado_para": {"$ne": me_id}}}, {"$sort": {"_id": -1}},
-        {"$group": {"_id": "$par", "m": {"$first": "$$ROOT"}}}])}
+    ids_ult = [d["m"] for d in db.messages.aggregate([
+        {"$match": {"par": {"$in": list(pares)}, "borrado_para": {"$ne": me_id}}},
+        {"$group": {"_id": "$par", "m": {"$max": "$_id"}}}])]
+    ultimos = {m["par"]: m for m in db.messages.find({"_id": {"$in": ids_ult}})}    
     sin_leer = {d["_id"]: d["n"] for d in db.messages.aggregate([
         {"$match": {"receptor": me_id, "leido": False,
                     "eliminado": {"$ne": True}, "borrado_para": {"$ne": me_id}}},

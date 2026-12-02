@@ -7,7 +7,7 @@ Flask + MongoDB + HTML/CSS/JS puro. Solo correos `@unmsm.edu.pe`.
 app.py            rutas Flask (API + sirve el frontend)
 db.py             conexión MongoDB e índices
 servicios.py      persistencia: autómata + grafo en MongoDB
-seed.py           carga árbol académico y foros (ejecutar 1 vez)
+seed.py           carga árbol académico e índices (ejecutar 1 vez)
 dominio/          matemática discreta pura (sin BD, probada con tests)
   validacion.py   lógica proposicional
   busqueda.py     álgebra de Boole (AST -> consulta Mongo)
@@ -45,7 +45,7 @@ Abre http://127.0.0.1:5000. Pruebas: `python -m unittest discover -s tests -t .`
 
 **B) MongoDB local**: instala MongoDB Community Server (con Compass). Con el servicio iniciado, el `.env.example` ya apunta a `mongodb://localhost:27017`.
 
-`python seed.py` crea los índices, el árbol académico y los foros. Es idempotente.
+`python seed.py` crea los índices y el árbol académico. Es idempotente.
 
 ## 3. Desplegar (Render, ejemplo)
 1. Sube el proyecto a GitHub (`.env` está en `.gitignore`; nunca lo subas).
@@ -64,5 +64,5 @@ Contraseñas con hash, sesión en cookie HttpOnly/SameSite, lista blanca de camp
 
 ## Limitaciones (menciónalas en el informe)
 - La regex valida el *formato* del correo, no que sea tuyo. Para cerrar el sistema de verdad hace falta un token de verificación enviado por correo.
-- Datos de `seed.py` son una muestra de facultades/escuelas: complétalos con la web oficial.
+- Las escuelas son las de la lista oficial de admisión; la agrupación en facultades se dedujo, verifícala en la web oficial.
 - Sin protección CSRF con token ni límite de intentos de login (mejoras posibles).

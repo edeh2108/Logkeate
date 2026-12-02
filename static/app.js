@@ -170,7 +170,8 @@ function llenarEscuelas(raiz, sel = $("sel-escuela")) {
     }
   }
 }
-
+let arbolCache = null;
+const arbolUnidades = async () => arbolCache || (arbolCache = await api("/api/unidades-publicas"));
 async function iniciar() {
   try {
     const u = await api("/api/me");
@@ -178,7 +179,7 @@ async function iniciar() {
   } catch {
     $("vista-auth").hidden = false;
     $("vista-app").hidden = true;
-    try { llenarEscuelas(await api("/api/unidades-publicas")); } catch (e) { mostrarError("msg-auth", e); }
+    try { llenarEscuelas(await arbolUnidades());  } catch (e) { mostrarError("msg-auth", e); }
   }
 }
 
@@ -1626,7 +1627,7 @@ async function mostrarMuro(id = null) {
 
 // Formulario de "Editar perfil" (oculto hasta presionar el boton)
 async function formularioEditar(u, uid) {
-  const arbol = await api("/api/unidades-publicas");
+  const arbol = await arbolUnidades();
   const campo = (etiqueta, control) => el("label", {}, etiqueta, control);
   const nombres = el("input", { value: u.nombres, maxlength: "80", required: "" });
   const bio = el("textarea", { maxlength: "160", placeholder: "Cuéntale a San Marcos quién eres (máx. 160 caracteres)" });

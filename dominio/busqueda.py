@@ -1,22 +1,10 @@
-"""Algebra de Boole: el filtro de busqueda es un arbol de expresion (AST)
-con operadores AND, OR, NOT y predicados simples. Se compila a una consulta MongoDB.
-
-Ejemplo AST:
-{"op":"OR","args":[
-   {"op":"AND","args":[{"campo":"facultad","cmp":"==","valor":"FISI"},
-                       {"campo":"ciclo","cmp":">=","valor":5}]},
-   {"campo":"intereses","cmp":"CONTAINS","valor":"deportes"}]}
-"""
-
-# campo -> (tipo, operadores permitidos). La lista blanca evita inyeccion NoSQL.
 CAMPOS = {
     "facultad":  (str, {"==", "CONTAINS"}),
     "ciclo":     (int, {"==", ">=", "<=", ">", "<"}),
     "intereses": (str, {"==", "CONTAINS"}),
-    "cursos":    (str, {"==", "CONTAINS"}),
 }
 OPS = {"==": "$eq", ">=": "$gte", "<=": "$lte", ">": "$gt", "<": "$lt", "CONTAINS": "$eq"}
-NORMALIZAR = {"facultad": str.upper, "intereses": str.lower, "cursos": str.upper}
+NORMALIZAR = {"facultad": str.upper, "intereses": str.lower}
 MAX_PROFUNDIDAD = 5
 MAX_ARGS = 10
 
