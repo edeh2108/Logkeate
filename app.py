@@ -880,7 +880,7 @@ def ver_interacciones(sid):
 @login_required
 def reaccionar_historia(sid):
     """Una reaccion por persona: repetir el mismo emoji la quita; otro emoji la reemplaza."""
-        s = historia_visible(sid)
+    s = historia_visible(sid)
     if s["autor"] == yo():
         raise ErrorApi("No puedes reaccionar a tu propia historia", 403)
     emoji = str(datos().get("emoji", ""))
