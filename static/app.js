@@ -428,13 +428,16 @@ function verHistorias(grupos, gi) {
     const accion = (promesa) => promesa.then((nuevo) => pintarInteracciones(pie, h, nuevo))
       .catch((e) => mostrarError("msg-app", e));
 
+    const soyDueno = grupos[gi].mio;
     const reacciones = el("div", { class: "visor-reacc" }, ...REACCIONES.map((emo) => {
       const n = d.reacciones[emo] || 0, mia = d.mia === emo;
+      // En tu propia historia solo ves cuántas reacciones recibiste (sin botones)
+      if (soyDueno) return n ? el("span", { class: "reacc" }, emo, el("small", {}, String(n))) : null;
       return el("button", { type: "button", class: "reacc" + (mia ? " activa" : ""), "aria-pressed": String(mia),
         "aria-label": `Reaccionar con ${emo}`,
         onclick: () => accion(api(`/api/historias/${h.id}/reaccion`, { method: "POST", body: { emoji: emo } })) },
         emo, ...(n ? [el("small", {}, String(n))] : []));
-    }));
+    }).filter(Boolean));
 
     const lista = el("ul", { class: "visor-coment" }, ...d.comentarios.map((c) => el("li", {},
       el("strong", {}, c.autor), " ", el("span", {}, c.texto),
