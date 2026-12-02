@@ -452,7 +452,7 @@ function verHistorias(grupos, gi) {
       const texto = inp.value.trim();
       if (texto) accion(api(`/api/historias/${h.id}/comentarios`, { method: "POST", body: { texto } }));
     });
-    pie.replaceChildren(reacciones, ...(d.comentarios.length ? [lista] : []), form);
+    pie.replaceChildren(reacciones, ...(d.comentarios.length ? [lista] : []), ...(soyDueno ? [] : [form]));
     lista.scrollTop = lista.scrollHeight;
   }
 

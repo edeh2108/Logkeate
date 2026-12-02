@@ -904,6 +904,8 @@ def reaccionar_historia(sid):
 @login_required
 def comentar_historia(sid):
     s = historia_visible(sid)
+    if s["autor"] == yo():
+        raise ErrorApi("No puedes comentar tu propia historia", 403)
     texto = str(datos().get("texto", "")).strip()
     if not 1 <= len(texto) <= 200:
         raise ErrorApi("El comentario debe tener entre 1 y 200 caracteres")
